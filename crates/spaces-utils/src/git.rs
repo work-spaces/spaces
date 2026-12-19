@@ -461,6 +461,72 @@ pub fn get_commit_hash(
     Ok(commit_hash)
 }
 
+pub fn get_commit_timestamp(
+    progress_bar: &mut console::Progress,
+    url: &str,
+    directory: &str,
+    rev: &str,
+) -> anyhow::Result<i64> {
+    let options = console::ExecuteOptions {
+        working_directory: Some(directory.into()),
+        arguments: vec![
+            "show".into(),
+            "-s".into(),
+            "--format=%ct".into(),
+            format!("{rev}^{{commit}}").into(),
+        ],
+        is_return_stdout: true,
+        ..Default::default()
+    };
+
+    let output = execute_git_command(progress_bar, url, options)
+        .context(format_context!(
+            "Failed to get commit timestamp for `{rev}` from {directory}"
+        ))?
+        .ok_or_else(|| {
+            format_error!("Git returned no output when getting commit timestamp for `{rev}`")
+        })?;
+
+    output.trim().parse::<i64>().context(format_context!(
+        "Failed to parse commit timestamp `{}` for `{rev}` from {directory}",
+        output.trim()
+    ))
+}
+
+pub fn get_commit_at_timestamp(
+    progress_bar: &mut console::Progress,
+    url: &str,
+    directory: &str,
+    rev: &str,
+    timestamp: i64,
+) -> anyhow::Result<Option<Arc<str>>> {
+    let options = console::ExecuteOptions {
+        working_directory: Some(directory.into()),
+        arguments: vec![
+            "rev-list".into(),
+            "-1".into(),
+            format!("--before=@{timestamp}").into(),
+            rev.into(),
+        ],
+        is_return_stdout: true,
+        ..Default::default()
+    };
+
+    let output = execute_git_command(progress_bar, url, options).context(format_context!(
+        "Failed to find commit on `{rev}` at or before timestamp {timestamp} in {directory}"
+    ))?;
+
+    let commit_hash = output.and_then(|e| {
+        let trimmed = e.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.into())
+        }
+    });
+    Ok(commit_hash)
+}
+
 pub fn base_ref_exists(
     progress_bar: &mut console::Progress,
     url: &str,
@@ -2004,6 +2070,75 @@ mod tests {
     fn commit(directory: &std::path::Path, message: &str) -> String {
         run_git(directory, &["commit", "--allow-empty", "-m", message]);
         run_git(directory, &["rev-parse", "HEAD"])
+    }
+
+    fn commit_at_timestamp(directory: &std::path::Path, message: &str, timestamp: i64) -> String {
+        let date = format!("@{timestamp} +0000");
+        let output = std::process::Command::new("git")
+            .current_dir(directory)
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .args([
+                "-c",
+                "user.name=Spaces Test",
+                "-c",
+                "user.email=spaces@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                message,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        run_git(directory, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn commit_timestamp_and_lookup_at_timestamp() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path();
+        run_git(repo_dir, &["init", "--quiet"]);
+
+        let c1 = commit_at_timestamp(repo_dir, "first", 1_700_000_000);
+        let c2 = commit_at_timestamp(repo_dir, "second", 1_700_001_000);
+        run_git(repo_dir, &["tag", "-a", "v1.0.0", "-m", "release v1.0.0"]);
+        let _c3 = commit_at_timestamp(repo_dir, "third", 1_700_002_000);
+
+        let console = console::Console::new_null();
+        let mut progress = console::Progress::new(console, "test", None, None);
+        let dir_str = repo_dir.to_str().unwrap();
+
+        assert_eq!(
+            get_commit_timestamp(&mut progress, "test", dir_str, &c1).unwrap(),
+            1_700_000_000
+        );
+        assert_eq!(
+            get_commit_timestamp(&mut progress, "test", dir_str, "v1.0.0").unwrap(),
+            1_700_001_000
+        );
+        assert_eq!(
+            get_commit_at_timestamp(&mut progress, "test", dir_str, "HEAD", 1_700_001_500)
+                .unwrap()
+                .as_deref(),
+            Some(c2.as_str())
+        );
+        assert_eq!(
+            get_commit_at_timestamp(&mut progress, "test", dir_str, "HEAD", 1_700_000_000)
+                .unwrap()
+                .as_deref(),
+            Some(c1.as_str())
+        );
+        assert_eq!(
+            get_commit_at_timestamp(&mut progress, "test", dir_str, "HEAD", 1_699_999_999).unwrap(),
+            None
+        );
     }
 
     #[test]

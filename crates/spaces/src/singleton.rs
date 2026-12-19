@@ -41,6 +41,8 @@ struct State {
     is_rescan: bool,
     is_lsp: bool,
     is_use_locks: bool,
+    is_locked_by_rev_timestamp: bool,
+    rev_timestamp_lock: Option<i64>,
     is_skip_deps: bool,
     is_create_digest_reports: bool,
     error_report: ErrorReport,
@@ -82,6 +84,8 @@ fn get_state() -> &'static lock::StateLock<State> {
         is_lsp: false,
         is_skip_deps: false,
         is_use_locks: false,
+        is_locked_by_rev_timestamp: false,
+        rev_timestamp_lock: None,
         is_create_digest_reports: false,
         error_report: ErrorReport::One,
         error_chain: Vec::new(),
@@ -299,6 +303,26 @@ pub fn get_is_use_locks() -> bool {
 pub fn set_use_locks() {
     let mut state = get_state().write();
     state.is_use_locks = true;
+}
+
+pub fn get_is_locked_by_rev_timestamp() -> bool {
+    let state = get_state().read();
+    state.is_locked_by_rev_timestamp
+}
+
+pub fn set_locked_by_rev_timestamp() {
+    let mut state = get_state().write();
+    state.is_locked_by_rev_timestamp = true;
+}
+
+pub fn get_rev_timestamp_lock() -> Option<i64> {
+    let state = get_state().read();
+    state.rev_timestamp_lock
+}
+
+pub fn set_rev_timestamp_lock(timestamp: i64) {
+    let mut state = get_state().write();
+    state.rev_timestamp_lock = Some(timestamp);
 }
 
 pub fn get_args_locks() -> HashMap<Arc<str>, Arc<str>> {

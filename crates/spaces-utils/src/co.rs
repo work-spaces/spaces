@@ -79,6 +79,9 @@ pub struct CoArgs {
     /// The workspaces lock rev's will override the rule rev for repos
     #[arg(long)]
     pub locked: bool,
+    /// Lock dependent branch repos to the timestamp of the top-level repo rev (must be a commit or tag, not a branch).
+    #[arg(long)]
+    pub locked_by_rev_timestamp: bool,
 }
 
 #[derive(Debug, clap::Subcommand, Clone)]
@@ -187,6 +190,7 @@ pub struct CheckoutRepoArgs {
     pub rev: Arc<str>,
     pub clone: Option<git::Clone>,
     pub sparse_checkout: Option<git::SparseCheckout>,
+    pub locked_by_rev_timestamp: bool,
 }
 
 pub struct CheckoutWorkflowArgs {
@@ -257,6 +261,10 @@ pub fn build_checkout_command_docstring(
 
     if checkout_args.create_lock_file {
         command_parts.push("  --create-lock-file".to_string());
+    }
+
+    if repo_args.locked_by_rev_timestamp {
+        command_parts.push("  --locked-by-rev-timestamp".to_string());
     }
 
     format!(
@@ -2071,6 +2079,7 @@ derive-from = "wf"
                 rev: arc("main"),
                 clone: None,
                 sparse_checkout: None,
+                locked_by_rev_timestamp: false,
             },
             &CheckoutArgs {
                 env: vec![],
@@ -2086,5 +2095,33 @@ derive-from = "wf"
 
         assert!(docstring.contains("--store=region=us"));
         assert!(docstring.contains("--store=enabled=true"));
+    }
+
+    #[test]
+    fn checkout_command_docstring_includes_locked_by_rev_timestamp() {
+        let docstring = build_checkout_command_docstring(
+            "demo",
+            crate::git::Clone::Default,
+            &CheckoutRepoArgs {
+                rule_name: None,
+                url: arc("https://example.com/repo.git"),
+                rev: arc("v1.0.0"),
+                clone: None,
+                sparse_checkout: None,
+                locked_by_rev_timestamp: true,
+            },
+            &CheckoutArgs {
+                env: vec![],
+                store: vec![],
+                store_for_docstring: None,
+                new_branch: vec![],
+                create_lock_file: false,
+                force_install_tools: false,
+                keep_workspace_on_failure: false,
+                lock: vec![],
+            },
+        );
+
+        assert!(docstring.contains("--locked-by-rev-timestamp"));
     }
 }

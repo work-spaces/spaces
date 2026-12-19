@@ -433,9 +433,11 @@ impl Git {
                     "while checking out existing workspace revision"
                 ))?;
 
-            // If on a branch, pull latest unless sync explicitly disables branch updates.
-            let is_branch_update_disabled_for_sync =
-                singleton::get_is_sync() && singleton::get_sync_options().no_update_branches;
+            // If on a branch, pull latest unless sync explicitly disables branch updates
+            // or the workspace is locked by top-level rev timestamp.
+            let is_branch_update_disabled_for_sync = singleton::get_is_sync()
+                && (singleton::get_sync_options().no_update_branches
+                    || workspace.read().settings.is_locked_by_rev_timestamp());
             if !is_branch_update_disabled_for_sync
                 && existing_repo.is_head_branch(progress)
                 && existing_repo.is_remote_branch_tracked(progress)
@@ -986,6 +988,45 @@ impl Git {
             }
         };
 
+        let is_locked_by_rev_timestamp = singleton::get_is_locked_by_rev_timestamp()
+            || workspace.read().settings.is_locked_by_rev_timestamp();
+        let is_top_level_checkout_repo = name.starts_with("//checkout:");
+        if is_locked_by_rev_timestamp && is_top_level_checkout_repo {
+            let is_top_level_branch =
+                git::is_head_branch(progress, &self.url, working_directory.as_ref())
+                    || ref_name.starts_with("refs/heads/")
+                    || ref_name.starts_with("refs/remotes/")
+                    || git::base_ref_exists(
+                        progress,
+                        &self.url,
+                        working_directory.as_ref(),
+                        &format!("refs/remotes/{ref_name}"),
+                    )
+                    .unwrap_or(false);
+            if is_top_level_branch {
+                return Err(format_error!(
+                    "--locked-by-rev-timestamp requires the top-level repo rev (`{ref_name}`) to be a commit or tag, not a branch"
+                ));
+            }
+
+            let timestamp = git::get_commit_timestamp(
+                progress,
+                &self.url,
+                working_directory.as_ref(),
+                "HEAD",
+            )
+            .map_err(|err| {
+                format_error!(
+                    "Failed to get commit timestamp for top-level repo rev `{ref_name}`\n{err:?}"
+                )
+            })?;
+            singleton::set_rev_timestamp_lock(timestamp);
+            logger(progress.console.clone(), self.url.clone()).info(
+                format!("locking dependent branch repos to rev `{ref_name}` timestamp {timestamp}")
+                    .as_str(),
+            );
+        }
+
         let is_use_lock = if is_new_branch == IsNewBranch::No {
             workspace.read().settings.is_use_locks()
         } else {
@@ -1018,15 +1059,18 @@ impl Git {
         } else {
             let repo_name = label::get_rule_name_from_label(name);
 
-            // First check locks pinned in workspace settings.
+            let rev_timestamp_lock =
+                if !is_top_level_checkout_repo && is_new_branch == IsNewBranch::No {
+                    singleton::get_rev_timestamp_lock()
+                } else {
+                    None
+                };
+
+            // First check locks pinned in workspace settings (includes `--lock=<path>=<rev>`).
             let settings_lock = workspace.read().get_settings_lock_for_repo(name);
 
             // Then check workspace lock-file locks if --locked is enabled.
-            let (commit_hash_lock, lock_source) = if let Some(lock) = settings_lock {
-                logger(progress.console.clone(), self.url.clone())
-                    .debug(format!("Found settings lock for {name}: {lock}").as_str());
-                (Some(lock), "workspace settings")
-            } else if is_use_lock {
+            let workspace_lock = if settings_lock.is_none() && is_use_lock {
                 let workspace_read = workspace.read();
                 let workspace_lock = workspace_read
                     .locks
@@ -1038,7 +1082,49 @@ impl Git {
                         format!("Found workspace lock for {name}: {workspace_lock:?}").as_str(),
                     );
                 }
-                (workspace_lock, "workspace lock file")
+                workspace_lock
+            } else {
+                None
+            };
+
+            // Finally fall back to rev timestamp lock for branch-specified dependent repos.
+            let (commit_hash_lock, lock_source) = if let Some(lock) = settings_lock {
+                logger(progress.console.clone(), self.url.clone())
+                    .debug(format!("Found settings lock for {name}: {lock}").as_str());
+                (Some(lock), "workspace settings")
+            } else if let Some(lock) = workspace_lock {
+                (Some(lock), "workspace lock file")
+            } else if let Some(timestamp) = rev_timestamp_lock {
+                let is_repo_branch =
+                    git::is_head_branch(progress, &self.url, working_directory.as_ref())
+                        || git::is_branch(
+                            progress,
+                            &self.url,
+                            working_directory.as_ref(),
+                            &ref_name,
+                        );
+                if is_repo_branch {
+                    let commit_hash = git::get_commit_at_timestamp(
+                        progress,
+                        &self.url,
+                        working_directory.as_ref(),
+                        "HEAD",
+                        timestamp,
+                    )
+                    .map_err(|err| {
+                        format_error!(
+                            "Failed to find commit at timestamp {timestamp} for rule {name}\n{err:?}"
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        format_error!(
+                            "No commit found on branch `{ref_name}` at or before timestamp {timestamp} for rule {name}"
+                        )
+                    })?;
+                    (Some(commit_hash), "rev timestamp")
+                } else {
+                    (None, "")
+                }
             } else {
                 (None, "")
             };
