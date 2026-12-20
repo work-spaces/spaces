@@ -430,6 +430,23 @@ fs_write_text(p("rm_dir/file.txt"), "x")
 fs_remove(p("rm_dir"), recursive = True)
 results["remove"]["remove_recursive"] = not fs_exists(p("rm_dir"))
 
+# Remove a dangling (broken) symlink (even with missing_ok=True)
+fs_symlink(p("does_not_exist_target"), p("broken_link"))
+fs_remove(p("broken_link"))
+results["remove"]["remove_broken_symlink"] = not fs_is_symlink(p("broken_link"))
+
+# Remove a valid symlink without deleting its target
+fs_write_text(p("rm_symlink_target.txt"), "keep")
+fs_symlink(p("rm_symlink_target.txt"), p("rm_symlink"))
+fs_remove(p("rm_symlink"))
+results["remove"]["remove_symlink"] = not fs_is_symlink(p("rm_symlink")) and fs_exists(p("rm_symlink_target.txt"))
+
+# Remove a valid symlink to a directory without deleting its target
+fs_mkdir(p("rm_dir_symlink_target"))
+fs_symlink(p("rm_dir_symlink_target"), p("rm_dir_symlink"))
+fs_remove(p("rm_dir_symlink"))
+results["remove"]["remove_dir_symlink"] = not fs_is_symlink(p("rm_dir_symlink")) and fs_exists(p("rm_dir_symlink_target"))
+
 # ============================================================================
 # Symlinks
 # ============================================================================
