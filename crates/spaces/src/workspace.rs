@@ -581,6 +581,10 @@ impl Workspace {
             settings.json.is_use_locks = Some(true);
         }
 
+        if singleton::get_is_locked_by_rev_timestamp() {
+            settings.json.is_locked_by_rev_timestamp = Some(true);
+        }
+
         // Load command line locks
         let locks = singleton::get_args_locks();
 

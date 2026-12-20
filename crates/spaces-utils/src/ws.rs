@@ -396,6 +396,8 @@ pub struct JsonSettings {
     pub order: Vec<Arc<str>>,
     pub is_scanned: Option<bool>,
     pub is_use_locks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_locked_by_rev_timestamp: Option<bool>,
     pub minimum_version: Option<Arc<str>>,
     #[serde(default = "HashMap::new")]
     pub locks: HashMap<Arc<str>, Arc<str>>,
@@ -432,6 +434,7 @@ impl JsonSettings {
             spaces_version: env!("CARGO_PKG_VERSION").into(),
             is_scanned: None,
             is_use_locks: None,
+            is_locked_by_rev_timestamp: None,
             digest: None,
             scanned_modules: HashSet::new(),
             members: HashMap::new(),
@@ -673,6 +676,10 @@ impl Settings {
         self.json.is_use_locks.unwrap_or(false)
     }
 
+    pub fn is_locked_by_rev_timestamp(&self) -> bool {
+        self.json.is_locked_by_rev_timestamp.unwrap_or(false)
+    }
+
     pub fn clear_inputs(&mut self) -> anyhow::Result<()> {
         self.bin.inputs.clear();
         Ok(())
@@ -796,5 +803,30 @@ mod tests {
         assert!(store.reload_if_modified_at_path(&path));
         assert!(store.entries.is_empty());
         assert_eq!(store.modified, None);
+    }
+
+    #[test]
+    fn json_settings_is_locked_by_rev_timestamp_is_backwards_compatible() {
+        let legacy_json = r#"{
+            "store_path": "/tmp/store",
+            "order": [],
+            "is_scanned": null,
+            "is_use_locks": null,
+            "digest": null,
+            "minimum_version": null
+        }"#;
+        let parsed: JsonSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.is_locked_by_rev_timestamp, None);
+
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("is_locked_by_rev_timestamp"));
+
+        let mut enabled = parsed;
+        enabled.is_locked_by_rev_timestamp = Some(true);
+        let serialized_enabled = serde_json::to_string(&enabled).unwrap();
+        assert!(serialized_enabled.contains("\"is_locked_by_rev_timestamp\":true"));
+
+        let reparsed: JsonSettings = serde_json::from_str(&serialized_enabled).unwrap();
+        assert_eq!(reparsed.is_locked_by_rev_timestamp, Some(true));
     }
 }

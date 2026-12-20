@@ -461,6 +461,72 @@ pub fn get_commit_hash(
     Ok(commit_hash)
 }
 
+pub fn get_commit_timestamp(
+    progress_bar: &mut console::Progress,
+    url: &str,
+    directory: &str,
+    rev: &str,
+) -> anyhow::Result<i64> {
+    let options = console::ExecuteOptions {
+        working_directory: Some(directory.into()),
+        arguments: vec![
+            "show".into(),
+            "-s".into(),
+            "--format=%ct".into(),
+            format!("{rev}^{{commit}}").into(),
+        ],
+        is_return_stdout: true,
+        ..Default::default()
+    };
+
+    let output = execute_git_command(progress_bar, url, options)
+        .context(format_context!(
+            "Failed to get commit timestamp for `{rev}` from {directory}"
+        ))?
+        .ok_or_else(|| {
+            format_error!("Git returned no output when getting commit timestamp for `{rev}`")
+        })?;
+
+    output.trim().parse::<i64>().context(format_context!(
+        "Failed to parse commit timestamp `{}` for `{rev}` from {directory}",
+        output.trim()
+    ))
+}
+
+pub fn get_commit_at_timestamp(
+    progress_bar: &mut console::Progress,
+    url: &str,
+    directory: &str,
+    rev: &str,
+    timestamp: i64,
+) -> anyhow::Result<Option<Arc<str>>> {
+    let options = console::ExecuteOptions {
+        working_directory: Some(directory.into()),
+        arguments: vec![
+            "rev-list".into(),
+            "-1".into(),
+            format!("--before=@{timestamp}").into(),
+            rev.into(),
+        ],
+        is_return_stdout: true,
+        ..Default::default()
+    };
+
+    let output = execute_git_command(progress_bar, url, options).context(format_context!(
+        "Failed to find commit on `{rev}` at or before timestamp {timestamp} in {directory}"
+    ))?;
+
+    let commit_hash = output.and_then(|e| {
+        let trimmed = e.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.into())
+        }
+    });
+    Ok(commit_hash)
+}
+
 pub fn base_ref_exists(
     progress_bar: &mut console::Progress,
     url: &str,
@@ -553,6 +619,165 @@ pub fn is_branch(
         ..Default::default()
     };
     execute_git_command(progress_bar, url, options).is_ok()
+}
+
+pub fn is_branch_ref(
+    progress_bar: &mut console::Progress,
+    url: &str,
+    directory: &str,
+    ref_name: &str,
+) -> bool {
+    if is_head_branch(progress_bar, url, directory) {
+        return true;
+    }
+    if ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/remotes/") {
+        return true;
+    }
+    if is_branch(progress_bar, url, directory, ref_name) {
+        return true;
+    }
+    base_ref_exists(
+        progress_bar,
+        url,
+        directory,
+        &format!("refs/remotes/{ref_name}"),
+    )
+    .unwrap_or(false)
+}
+
+fn get_upstream_ref(
+    progress_bar: &mut console::Progress,
+    url: &str,
+    directory: &str,
+    branch_name: &str,
+) -> Option<Arc<str>> {
+    let options = console::ExecuteOptions {
+        working_directory: Some(directory.into()),
+        arguments: vec![
+            "rev-parse".into(),
+            "--verify".into(),
+            "--symbolic-full-name".into(),
+            format!("{branch_name}@{{upstream}}").into(),
+        ],
+        is_return_stdout: true,
+        ..Default::default()
+    };
+    execute_git_command(progress_bar, url, options)
+        .ok()
+        .flatten()
+        .and_then(|output| {
+            let trimmed = output.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.into())
+            }
+        })
+        .filter(|upstream_ref: &Arc<str>| {
+            base_ref_exists(progress_bar, url, directory, upstream_ref).unwrap_or(false)
+        })
+}
+
+pub fn resolve_branch_search_ref(
+    progress_bar: &mut console::Progress,
+    url: &str,
+    directory: &str,
+    ref_name: &str,
+) -> Arc<str> {
+    if ref_name.starts_with("refs/remotes/") {
+        if base_ref_exists(progress_bar, url, directory, ref_name).unwrap_or(false) {
+            return ref_name.into();
+        }
+        return "HEAD".into();
+    }
+
+    if !ref_name.starts_with("refs/") {
+        let remote_ref = format!("refs/remotes/{ref_name}");
+        if base_ref_exists(progress_bar, url, directory, &remote_ref).unwrap_or(false) {
+            return remote_ref.into();
+        }
+    }
+
+    let local_branch: Option<Arc<str>> = if let Some(branch) = ref_name.strip_prefix("refs/heads/")
+    {
+        Some(branch.into())
+    } else if !ref_name.starts_with("refs/") && is_branch(progress_bar, url, directory, ref_name) {
+        Some(ref_name.into())
+    } else {
+        get_current_branch(progress_bar, url, directory)
+            .ok()
+            .flatten()
+    };
+
+    if let Some(branch) = local_branch {
+        if let Some(upstream_ref) = get_upstream_ref(progress_bar, url, directory, &branch) {
+            return upstream_ref;
+        }
+        let origin_ref = format!("refs/remotes/origin/{branch}");
+        if base_ref_exists(progress_bar, url, directory, &origin_ref).unwrap_or(false) {
+            return origin_ref.into();
+        }
+    }
+
+    "HEAD".into()
+}
+
+pub fn is_shallow_repository(
+    progress_bar: &mut console::Progress,
+    url: &str,
+    directory: &str,
+) -> anyhow::Result<bool> {
+    let options = console::ExecuteOptions {
+        working_directory: Some(directory.into()),
+        arguments: vec!["rev-parse".into(), "--is-shallow-repository".into()],
+        is_return_stdout: true,
+        ..Default::default()
+    };
+    let output = execute_git_command(progress_bar, url, options).context(format_context!(
+        "Failed to check if {directory} is a shallow repository"
+    ))?;
+    Ok(output.map(|s| s.trim() == "true").unwrap_or(false))
+}
+
+pub fn fetch_shallow_since(
+    progress_bar: &mut console::Progress,
+    url: &str,
+    directory: &str,
+    remote: &str,
+    branch: &str,
+    timestamp: i64,
+) -> anyhow::Result<()> {
+    let options = console::ExecuteOptions {
+        working_directory: Some(directory.into()),
+        arguments: vec![
+            "fetch".into(),
+            format!("--shallow-since=@{timestamp}").into(),
+            remote.into(),
+            branch.into(),
+        ],
+        ..Default::default()
+    };
+    execute_git_command(progress_bar, url, options).context(format_context!(
+        "Failed to fetch --shallow-since=@{timestamp} {remote} {branch} in {directory}"
+    ))?;
+    Ok(())
+}
+
+pub fn fetch_unshallow(
+    progress_bar: &mut console::Progress,
+    url: &str,
+    directory: &str,
+    remote: &str,
+) -> anyhow::Result<()> {
+    let options = console::ExecuteOptions {
+        working_directory: Some(directory.into()),
+        arguments: vec!["fetch".into(), "--unshallow".into(), remote.into()],
+        ..Default::default()
+    };
+    execute_git_command(progress_bar, url, options).context(format_context!(
+        "Failed to unshallow repository from {remote} in {directory}"
+    ))?;
+    Ok(())
 }
 
 pub fn is_current_branch(
@@ -1689,6 +1914,25 @@ impl Repository {
         is_branch(progress_bar, &self.url, &self.full_path, ref_name)
     }
 
+    pub fn is_branch_ref(&self, progress_bar: &mut console::Progress, ref_name: &str) -> bool {
+        is_branch_ref(progress_bar, &self.url, &self.full_path, ref_name)
+    }
+
+    pub fn resolve_branch_search_ref(
+        &self,
+        progress_bar: &mut console::Progress,
+        ref_name: &str,
+    ) -> Arc<str> {
+        resolve_branch_search_ref(progress_bar, &self.url, &self.full_path, ref_name)
+    }
+
+    pub fn is_shallow_repository(
+        &self,
+        progress_bar: &mut console::Progress,
+    ) -> anyhow::Result<bool> {
+        is_shallow_repository(progress_bar, &self.url, &self.full_path)
+    }
+
     pub fn is_current_branch(&self, progress_bar: &mut console::Progress, ref_name: &str) -> bool {
         is_current_branch(progress_bar, &self.url, &self.full_path, ref_name)
     }
@@ -2004,6 +2248,247 @@ mod tests {
     fn commit(directory: &std::path::Path, message: &str) -> String {
         run_git(directory, &["commit", "--allow-empty", "-m", message]);
         run_git(directory, &["rev-parse", "HEAD"])
+    }
+
+    fn commit_at_timestamp(directory: &std::path::Path, message: &str, timestamp: i64) -> String {
+        let date = format!("@{timestamp} +0000");
+        let output = std::process::Command::new("git")
+            .current_dir(directory)
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .args([
+                "-c",
+                "user.name=Spaces Test",
+                "-c",
+                "user.email=spaces@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                message,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        run_git(directory, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn commit_timestamp_and_lookup_at_timestamp() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path();
+        run_git(repo_dir, &["init", "--quiet"]);
+
+        let c1 = commit_at_timestamp(repo_dir, "first", 1_700_000_000);
+        let c2 = commit_at_timestamp(repo_dir, "second", 1_700_001_000);
+        run_git(repo_dir, &["tag", "-a", "v1.0.0", "-m", "release v1.0.0"]);
+        let _c3 = commit_at_timestamp(repo_dir, "third", 1_700_002_000);
+
+        let console = console::Console::new_null();
+        let mut progress = console::Progress::new(console, "test", None, None);
+        let dir_str = repo_dir.to_str().unwrap();
+
+        assert_eq!(
+            get_commit_timestamp(&mut progress, "test", dir_str, &c1).unwrap(),
+            1_700_000_000
+        );
+        assert_eq!(
+            get_commit_timestamp(&mut progress, "test", dir_str, "v1.0.0").unwrap(),
+            1_700_001_000
+        );
+        assert_eq!(
+            get_commit_at_timestamp(&mut progress, "test", dir_str, "HEAD", 1_700_001_500)
+                .unwrap()
+                .as_deref(),
+            Some(c2.as_str())
+        );
+        assert_eq!(
+            get_commit_at_timestamp(&mut progress, "test", dir_str, "HEAD", 1_700_000_000)
+                .unwrap()
+                .as_deref(),
+            Some(c1.as_str())
+        );
+        assert_eq!(
+            get_commit_at_timestamp(&mut progress, "test", dir_str, "HEAD", 1_699_999_999).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn is_branch_ref_recognizes_branches_and_rejects_tags_and_shas() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let remote_dir = temp_dir.path().join("remote");
+        let clone_dir = temp_dir.path().join("clone");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        run_git(&remote_dir, &["init", "--quiet", "-b", "main"]);
+        let c1 = commit(&remote_dir, "first");
+        run_git(
+            &remote_dir,
+            &["tag", "-a", "v1.0.0", "-m", "release v1.0.0"],
+        );
+
+        run_git(
+            temp_dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                remote_dir.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+        );
+
+        let console = console::Console::new_null();
+        let mut progress = console::Progress::new(console, "test", None, None);
+        let dir_str = clone_dir.to_str().unwrap();
+
+        // While HEAD is on branch `main`, is_branch_ref is true.
+        assert!(is_branch_ref(&mut progress, "test", dir_str, "main"));
+
+        // Detach HEAD to the commit SHA to verify ref_name-based checks.
+        run_git(&clone_dir, &["checkout", "--quiet", "--detach", &c1]);
+        assert!(is_branch_ref(&mut progress, "test", dir_str, "main"));
+        assert!(is_branch_ref(
+            &mut progress,
+            "test",
+            dir_str,
+            "refs/heads/main"
+        ));
+        assert!(is_branch_ref(
+            &mut progress,
+            "test",
+            dir_str,
+            "refs/remotes/origin/main"
+        ));
+        assert!(is_branch_ref(&mut progress, "test", dir_str, "origin/main"));
+
+        // Tags and raw commit SHAs must not be classified as branches.
+        assert!(!is_branch_ref(&mut progress, "test", dir_str, "v1.0.0"));
+        assert!(!is_branch_ref(
+            &mut progress,
+            "test",
+            dir_str,
+            "refs/tags/v1.0.0"
+        ));
+        assert!(!is_branch_ref(&mut progress, "test", dir_str, &c1));
+        assert!(!is_branch_ref(&mut progress, "test", dir_str, "HEAD"));
+    }
+
+    #[test]
+    fn resolve_branch_search_ref_prefers_remote_refs_and_falls_back_to_head() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let origin_dir = temp_dir.path().join("origin");
+        let upstream_dir = temp_dir.path().join("upstream");
+        let clone_dir = temp_dir.path().join("clone");
+        let local_only_dir = temp_dir.path().join("local_only");
+        std::fs::create_dir_all(&origin_dir).unwrap();
+        std::fs::create_dir_all(&upstream_dir).unwrap();
+        std::fs::create_dir_all(&local_only_dir).unwrap();
+
+        run_git(&origin_dir, &["init", "--quiet", "-b", "main"]);
+        commit(&origin_dir, "origin first");
+        run_git(&origin_dir, &["checkout", "--quiet", "-b", "feature"]);
+        commit(&origin_dir, "origin feature");
+        run_git(&origin_dir, &["checkout", "--quiet", "main"]);
+
+        run_git(&upstream_dir, &["init", "--quiet", "-b", "custom"]);
+        commit(&upstream_dir, "upstream custom");
+
+        run_git(
+            temp_dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin_dir.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+        );
+        run_git(
+            &clone_dir,
+            &["remote", "add", "upstream", upstream_dir.to_str().unwrap()],
+        );
+        run_git(&clone_dir, &["fetch", "--quiet", "upstream"]);
+        run_git(
+            &clone_dir,
+            &[
+                "checkout",
+                "--quiet",
+                "-b",
+                "custom",
+                "--track",
+                "upstream/custom",
+            ],
+        );
+        // Local branch without upstream config matching refs/remotes/origin/feature.
+        run_git(&clone_dir, &["branch", "feature", "origin/feature"]);
+        run_git(&clone_dir, &["branch", "--unset-upstream", "main"]);
+        run_git(&clone_dir, &["checkout", "--quiet", "main"]);
+
+        run_git(&local_only_dir, &["init", "--quiet", "-b", "main"]);
+        commit(&local_only_dir, "local only");
+
+        let console = console::Console::new_null();
+        let mut progress = console::Progress::new(console, "test", None, None);
+        let clone_str = clone_dir.to_str().unwrap();
+        let local_only_str = local_only_dir.to_str().unwrap();
+
+        // Explicit remote-tracking refs (qualified and shorthand).
+        assert_eq!(
+            resolve_branch_search_ref(&mut progress, "test", clone_str, "refs/remotes/origin/main")
+                .as_ref(),
+            "refs/remotes/origin/main"
+        );
+        assert_eq!(
+            resolve_branch_search_ref(&mut progress, "test", clone_str, "origin/main").as_ref(),
+            "refs/remotes/origin/main"
+        );
+        assert_eq!(
+            resolve_branch_search_ref(
+                &mut progress,
+                "test",
+                clone_str,
+                "refs/remotes/origin/does-not-exist"
+            )
+            .as_ref(),
+            "HEAD"
+        );
+
+        // Local branch with configured upstream on a non-origin remote.
+        assert_eq!(
+            resolve_branch_search_ref(&mut progress, "test", clone_str, "custom").as_ref(),
+            "refs/remotes/upstream/custom"
+        );
+        assert_eq!(
+            resolve_branch_search_ref(&mut progress, "test", clone_str, "refs/heads/custom")
+                .as_ref(),
+            "refs/remotes/upstream/custom"
+        );
+
+        // Local branch without configured upstream falls back to refs/remotes/origin/<branch>.
+        assert_eq!(
+            resolve_branch_search_ref(&mut progress, "test", clone_str, "main").as_ref(),
+            "refs/remotes/origin/main"
+        );
+        assert_eq!(
+            resolve_branch_search_ref(&mut progress, "test", clone_str, "refs/heads/feature")
+                .as_ref(),
+            "refs/remotes/origin/feature"
+        );
+
+        // Local-only branch with no remote-tracking ref falls back to HEAD.
+        assert_eq!(
+            resolve_branch_search_ref(&mut progress, "test", local_only_str, "main").as_ref(),
+            "HEAD"
+        );
+        assert_eq!(
+            resolve_branch_search_ref(&mut progress, "test", local_only_str, "refs/heads/main")
+                .as_ref(),
+            "HEAD"
+        );
     }
 
     #[test]

@@ -300,6 +300,7 @@ fn checkout_co_repo(
     name: Arc<str>,
     keep_workspace_on_failure: bool,
     lock: Vec<Arc<str>>,
+    locked_by_rev_timestamp: bool,
 ) -> anyhow::Result<()> {
     let is_ci: ci::IsCi = singleton::get_is_ci().into();
     let group_name = format!("Spaces Checkout Repo {}", co.url);
@@ -318,6 +319,7 @@ fn checkout_co_repo(
                 rev: co.rev,
                 clone: co.clone,
                 sparse_checkout: co.sparse_checkout,
+                locked_by_rev_timestamp,
             },
             utils::co::CheckoutArgs {
                 env: co.env.unwrap_or_default(),
@@ -340,6 +342,7 @@ pub fn checkout_co(
     name: Arc<str>,
     keep_workspace_on_failure: bool,
     lock: Vec<Arc<str>>,
+    locked_by_rev_timestamp: bool,
 ) -> anyhow::Result<()> {
     let result = match co {
         utils::co::Checkout::Workflow(workflow) => checkout_co_workflow(
@@ -349,9 +352,14 @@ pub fn checkout_co(
             keep_workspace_on_failure,
             lock,
         ),
-        utils::co::Checkout::Repo(repo) => {
-            checkout_co_repo(console.clone(), repo, name, keep_workspace_on_failure, lock)
-        }
+        utils::co::Checkout::Repo(repo) => checkout_co_repo(
+            console.clone(),
+            repo,
+            name,
+            keep_workspace_on_failure,
+            lock,
+            locked_by_rev_timestamp,
+        ),
         utils::co::Checkout::RepoDerived(_) => {
             return Err(format_error!(
                 "Internal Error: RepoDerived should be resolved before checkout"

@@ -433,9 +433,11 @@ impl Git {
                     "while checking out existing workspace revision"
                 ))?;
 
-            // If on a branch, pull latest unless sync explicitly disables branch updates.
-            let is_branch_update_disabled_for_sync =
-                singleton::get_is_sync() && singleton::get_sync_options().no_update_branches;
+            // If on a branch, pull latest unless sync explicitly disables branch updates
+            // or the workspace is locked by top-level rev timestamp.
+            let is_branch_update_disabled_for_sync = singleton::get_is_sync()
+                && (singleton::get_sync_options().no_update_branches
+                    || workspace.read().settings.is_locked_by_rev_timestamp());
             if !is_branch_update_disabled_for_sync
                 && existing_repo.is_head_branch(progress)
                 && existing_repo.is_remote_branch_tracked(progress)
@@ -986,6 +988,10 @@ impl Git {
             }
         };
 
+        let is_locked_by_rev_timestamp = singleton::get_is_locked_by_rev_timestamp()
+            || workspace.read().settings.is_locked_by_rev_timestamp();
+        let is_top_level_checkout_repo = name.starts_with("//checkout:");
+
         let is_use_lock = if is_new_branch == IsNewBranch::No {
             workspace.read().settings.is_use_locks()
         } else {
@@ -999,34 +1005,14 @@ impl Git {
         logger(progress.console.clone(), self.url.clone())
             .debug(format!("Is use lock: {is_use_lock}").as_str());
 
-        if workspace.read().is_create_lock_file {
-            logger(progress.console.clone(), self.url.clone()).debug("creating lock file");
-            if let Some(commit_hash) =
-                git::get_commit_hash(progress, &self.url, working_directory.as_ref()).map_err(
-                    |err| format_error!("Failed to get commit hash for rule {name}\n{err:?}"),
-                )?
-            {
-                let rev: Arc<str> =
-                    if let Some(tag) = git::get_commit_tag(progress, &self.url, &self.spaces_key) {
-                        tag
-                    } else {
-                        commit_hash
-                    };
-                // strip the trailing newline
-                workspace.write().add_git_commit_lock(name, rev);
-            }
-        } else {
+        if !is_create_lock_file || is_locked_by_rev_timestamp {
             let repo_name = label::get_rule_name_from_label(name);
 
-            // First check locks pinned in workspace settings.
+            // First check locks pinned in workspace settings (includes `--lock=<path>=<rev>`).
             let settings_lock = workspace.read().get_settings_lock_for_repo(name);
 
             // Then check workspace lock-file locks if --locked is enabled.
-            let (commit_hash_lock, lock_source) = if let Some(lock) = settings_lock {
-                logger(progress.console.clone(), self.url.clone())
-                    .debug(format!("Found settings lock for {name}: {lock}").as_str());
-                (Some(lock), "workspace settings")
-            } else if is_use_lock {
+            let workspace_lock = if settings_lock.is_none() && is_use_lock {
                 let workspace_read = workspace.read();
                 let workspace_lock = workspace_read
                     .locks
@@ -1038,13 +1024,149 @@ impl Git {
                         format!("Found workspace lock for {name}: {workspace_lock:?}").as_str(),
                     );
                 }
-                (workspace_lock, "workspace lock file")
+                workspace_lock
+            } else {
+                None
+            };
+
+            let rev_timestamp_lock = if is_locked_by_rev_timestamp
+                && !is_top_level_checkout_repo
+                && is_new_branch == IsNewBranch::No
+            {
+                singleton::get_rev_timestamp_lock()
+            } else {
+                None
+            };
+
+            // Finally fall back to rev timestamp lock for branch-specified dependent repos.
+            let (commit_hash_lock, lock_source) = if let Some(lock) = settings_lock {
+                logger(progress.console.clone(), self.url.clone())
+                    .debug(format!("Found settings lock for {name}: {lock}").as_str());
+                (Some(lock), "workspace settings")
+            } else if let Some(lock) = workspace_lock {
+                (Some(lock), "workspace lock file")
+            } else if let Some(timestamp) = rev_timestamp_lock {
+                if git::is_branch_ref(progress, &self.url, working_directory.as_ref(), &ref_name) {
+                    let search_ref = git::resolve_branch_search_ref(
+                        progress,
+                        &self.url,
+                        working_directory.as_ref(),
+                        &ref_name,
+                    );
+                    let mut commit_hash = git::get_commit_at_timestamp(
+                        progress,
+                        &self.url,
+                        working_directory.as_ref(),
+                        &search_ref,
+                        timestamp,
+                    )
+                    .map_err(|err| {
+                        format_error!(
+                            "Failed to find commit on `{search_ref}` at timestamp {timestamp} for rule {name}\n{err:?}"
+                        )
+                    })?;
+
+                    if commit_hash.is_none()
+                        && git::is_shallow_repository(
+                            progress,
+                            &self.url,
+                            working_directory.as_ref(),
+                        )
+                        .unwrap_or(false)
+                    {
+                        let (remote, branch) = search_ref
+                            .strip_prefix("refs/remotes/")
+                            .and_then(|rest| rest.split_once('/'))
+                            .unwrap_or(("origin", ref_name.as_ref()));
+
+                        logger(progress.console.clone(), self.url.clone()).debug(
+                            format!(
+                                "shallow repo {name} has no commit at or before {timestamp}; fetching history from {remote} {branch}"
+                            )
+                            .as_str(),
+                        );
+
+                        if let Err(err) = git::fetch_shallow_since(
+                            progress,
+                            &self.url,
+                            working_directory.as_ref(),
+                            remote,
+                            branch,
+                            timestamp,
+                        ) {
+                            logger(progress.console.clone(), self.url.clone()).debug(
+                                format!(
+                                    "shallow-since fetch failed for {name}, will fall back to unshallow: {err:?}"
+                                )
+                                .as_str(),
+                            );
+                        }
+
+                        commit_hash = git::get_commit_at_timestamp(
+                            progress,
+                            &self.url,
+                            working_directory.as_ref(),
+                            &search_ref,
+                            timestamp,
+                        )
+                        .map_err(|err| {
+                            format_error!(
+                                "Failed to find commit on `{search_ref}` at timestamp {timestamp} for rule {name}\n{err:?}"
+                            )
+                        })?;
+
+                        if commit_hash.is_none()
+                            && git::is_shallow_repository(
+                                progress,
+                                &self.url,
+                                working_directory.as_ref(),
+                            )
+                            .unwrap_or(false)
+                        {
+                            git::fetch_unshallow(
+                                progress,
+                                &self.url,
+                                working_directory.as_ref(),
+                                remote,
+                            )
+                            .map_err(|err| {
+                                format_error!(
+                                    "Failed to unshallow repo `{name}` from `{remote}` to find commit at or before timestamp {timestamp}\n{err:?}"
+                                )
+                            })?;
+
+                            commit_hash = git::get_commit_at_timestamp(
+                                progress,
+                                &self.url,
+                                working_directory.as_ref(),
+                                &search_ref,
+                                timestamp,
+                            )
+                            .map_err(|err| {
+                                format_error!(
+                                    "Failed to find commit on `{search_ref}` at timestamp {timestamp} for rule {name}\n{err:?}"
+                                )
+                            })?;
+                        }
+                    }
+
+                    let commit_hash = commit_hash.ok_or_else(|| {
+                        format_error!(
+                            "No commit found on branch `{ref_name}` (searched `{search_ref}`) at or before timestamp {timestamp} for rule {name}"
+                        )
+                    })?;
+                    (Some(commit_hash), "rev timestamp")
+                } else {
+                    (None, "")
+                }
             } else {
                 (None, "")
             };
 
             logger(progress.console.clone(), self.url.clone())
                 .debug(format!("Is lock for {name}: {commit_hash_lock:?}").as_str());
+
+            let effective_rev = commit_hash_lock.clone().unwrap_or_else(|| ref_name.clone());
 
             if let Some(commit_hash) = commit_hash_lock {
                 logger(progress.console.clone(), self.url.clone()).info(
@@ -1071,6 +1193,56 @@ impl Git {
                 })?;
 
                 is_locked = true;
+            }
+
+            if is_locked_by_rev_timestamp && is_top_level_checkout_repo {
+                if git::is_branch_ref(
+                    progress,
+                    &self.url,
+                    working_directory.as_ref(),
+                    effective_rev.as_ref(),
+                ) {
+                    return Err(format_error!(
+                        "--locked-by-rev-timestamp requires the top-level repo rev (`{effective_rev}`) to be a commit or tag, not a branch"
+                    ));
+                }
+
+                let timestamp = git::get_commit_timestamp(
+                    progress,
+                    &self.url,
+                    working_directory.as_ref(),
+                    "HEAD",
+                )
+                .map_err(|err| {
+                    format_error!(
+                        "Failed to get commit timestamp for top-level repo rev `{effective_rev}`\n{err:?}"
+                    )
+                })?;
+                singleton::set_rev_timestamp_lock(timestamp);
+                logger(progress.console.clone(), self.url.clone()).info(
+                    format!(
+                        "locking dependent branch repos to rev `{effective_rev}` timestamp {timestamp}"
+                    )
+                    .as_str(),
+                );
+            }
+        }
+
+        if is_create_lock_file {
+            logger(progress.console.clone(), self.url.clone()).debug("creating lock file");
+            if let Some(commit_hash) =
+                git::get_commit_hash(progress, &self.url, working_directory.as_ref()).map_err(
+                    |err| format_error!("Failed to get commit hash for rule {name}\n{err:?}"),
+                )?
+            {
+                let rev: Arc<str> =
+                    if let Some(tag) = git::get_commit_tag(progress, &self.url, &self.spaces_key) {
+                        tag
+                    } else {
+                        commit_hash
+                    };
+                // strip the trailing newline
+                workspace.write().add_git_commit_lock(name, rev);
             }
         }
 
@@ -1527,5 +1699,263 @@ mod tests {
                 .unwrap(),
             "genuinely local commits must still be detected"
         );
+    }
+
+    fn commit_at_timestamp(directory: &std::path::Path, message: &str, timestamp: i64) -> String {
+        let date = format!("@{timestamp} +0000");
+        let output = std::process::Command::new("git")
+            .current_dir(directory)
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .args([
+                "-c",
+                "user.name=Spaces Test",
+                "-c",
+                "user.email=spaces@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                message,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        run_git(directory, &["rev-parse", "HEAD"])
+    }
+
+    struct CwdGuard(std::path::PathBuf);
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    fn make_test_workspace(workspace_dir: &std::path::Path) -> (workspace::WorkspaceArc, CwdGuard) {
+        let orig_cwd = std::env::current_dir().unwrap();
+        std::fs::write(workspace_dir.join("env.spaces.star"), "").unwrap();
+        let console = console::Console::new_null();
+        let ws = workspace::Workspace::new(
+            console,
+            Some(workspace_dir.to_str().unwrap().into()),
+            workspace::IsClearInputs::No,
+            None,
+            workspace::IsCheckoutPhase::Yes,
+            workspace::IsCreateLogFolder::No,
+        )
+        .unwrap();
+        (Arc::new(lock::StateLock::new(ws)), CwdGuard(orig_cwd))
+    }
+
+    #[test]
+    fn top_level_lock_override_determines_rev_timestamp_cutoff() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("source");
+        let ws_dir = temp_dir.path().join("ws");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&ws_dir).unwrap();
+
+        run_git(
+            &source,
+            &["init", "--initial-branch=main", "--object-format=sha1"],
+        );
+        let c1 = commit_at_timestamp(&source, "v1 commit", 1_700_000_000);
+        run_git(&source, &["tag", "-a", "v1", "-m", "v1"]);
+        let _c2 = commit_at_timestamp(&source, "v2 commit", 1_700_002_000);
+        run_git(&source, &["tag", "-a", "v2", "-m", "v2"]);
+
+        run_git(
+            temp_dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                source.to_str().unwrap(),
+                ws_dir.join("root").to_str().unwrap(),
+            ],
+        );
+
+        let (ws, _cwd_guard) = make_test_workspace(&ws_dir);
+        {
+            let mut ws_write = ws.write();
+            ws_write.settings.json.is_locked_by_rev_timestamp = Some(true);
+            ws_write
+                .settings
+                .json
+                .locks
+                .insert("//checkout:root".into(), "v1".into());
+        }
+
+        let executor = Git {
+            url: source.to_str().unwrap().into(),
+            spaces_key: "root".into(),
+            worktree_path: "root".into(),
+            checkout: git::Checkout::Revision("v2".into()),
+            clone: git::Clone::Default,
+            is_evaluate_spaces_modules: false,
+            sparse_checkout: None,
+            working_directory: Some(ws_dir.to_str().unwrap().into()),
+        };
+
+        let mut progress = console::Progress::new(console::Console::new_null(), "test", None, None);
+        executor
+            .execute(&mut progress, ws.clone(), "//checkout:root")
+            .unwrap();
+
+        assert_eq!(run_git(&ws_dir.join("root"), &["rev-parse", "HEAD"]), c1);
+        assert_eq!(singleton::get_rev_timestamp_lock(), Some(1_700_000_000));
+    }
+
+    #[test]
+    fn create_lock_file_records_timestamp_locked_commits() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("dep");
+        let ws_dir = temp_dir.path().join("ws");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&ws_dir).unwrap();
+
+        run_git(
+            &source,
+            &["init", "--initial-branch=main", "--object-format=sha1"],
+        );
+        let c1 = commit_at_timestamp(&source, "first", 1_700_000_000);
+        let _c2 = commit_at_timestamp(&source, "second", 1_700_002_000);
+
+        run_git(
+            temp_dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                source.to_str().unwrap(),
+                ws_dir.join("dep").to_str().unwrap(),
+            ],
+        );
+
+        singleton::set_rev_timestamp_lock(1_700_001_000);
+        let (ws, _cwd_guard) = make_test_workspace(&ws_dir);
+        {
+            let mut ws_write = ws.write();
+            ws_write.is_create_lock_file = true;
+            ws_write.settings.json.is_locked_by_rev_timestamp = Some(true);
+        }
+
+        let executor = Git {
+            url: source.to_str().unwrap().into(),
+            spaces_key: "dep".into(),
+            worktree_path: "dep".into(),
+            checkout: git::Checkout::Revision("main".into()),
+            clone: git::Clone::Default,
+            is_evaluate_spaces_modules: false,
+            sparse_checkout: None,
+            working_directory: Some(ws_dir.to_str().unwrap().into()),
+        };
+
+        let mut progress = console::Progress::new(console::Console::new_null(), "test", None, None);
+        executor
+            .execute(&mut progress, ws.clone(), "//dep:lib")
+            .unwrap();
+
+        assert_eq!(run_git(&ws_dir.join("dep"), &["rev-parse", "HEAD"]), c1);
+        assert_eq!(
+            ws.read().locks.get("//dep:lib").map(|s| s.as_ref()),
+            Some(c1.as_str())
+        );
+    }
+
+    #[test]
+    fn sync_searches_fetched_remote_branch_for_eligible_commit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("dep");
+        let ws_dir = temp_dir.path().join("ws");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&ws_dir).unwrap();
+
+        run_git(
+            &source,
+            &["init", "--initial-branch=main", "--object-format=sha1"],
+        );
+        let c1 = commit_at_timestamp(&source, "first", 1_700_000_000);
+        let c2 = commit_at_timestamp(&source, "second", 1_700_001_000);
+        let _c3 = commit_at_timestamp(&source, "third", 1_700_003_000);
+
+        let dep_dir = ws_dir.join("dep");
+        run_git(
+            temp_dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                source.to_str().unwrap(),
+                dep_dir.to_str().unwrap(),
+            ],
+        );
+        // Keep local branch `main` at c1 without upstream tracking so pull is skipped,
+        // simulating sync while refs/remotes/origin/main already has c2 and c3.
+        run_git(&dep_dir, &["reset", "--quiet", "--hard", &c1]);
+        run_git(&dep_dir, &["branch", "--unset-upstream", "main"]);
+
+        singleton::set_rev_timestamp_lock(1_700_002_000);
+        let (ws, _cwd_guard) = make_test_workspace(&ws_dir);
+        ws.write().settings.json.is_locked_by_rev_timestamp = Some(true);
+
+        let executor = Git {
+            url: source.to_str().unwrap().into(),
+            spaces_key: "dep".into(),
+            worktree_path: "dep".into(),
+            checkout: git::Checkout::Revision("main".into()),
+            clone: git::Clone::Default,
+            is_evaluate_spaces_modules: false,
+            sparse_checkout: None,
+            working_directory: Some(ws_dir.to_str().unwrap().into()),
+        };
+
+        let mut progress = console::Progress::new(console::Console::new_null(), "test", None, None);
+        executor
+            .execute(&mut progress, ws.clone(), "//dep:lib")
+            .unwrap();
+
+        assert_eq!(run_git(&dep_dir, &["rev-parse", "HEAD"]), c2);
+    }
+
+    #[test]
+    fn shallow_dependency_fetches_history_for_rev_timestamp_lock() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("dep");
+        let ws_dir = temp_dir.path().join("ws");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&ws_dir).unwrap();
+
+        run_git(
+            &source,
+            &["init", "--initial-branch=main", "--object-format=sha1"],
+        );
+        let c1 = commit_at_timestamp(&source, "first", 1_700_000_000);
+        let _c2 = commit_at_timestamp(&source, "second", 1_700_002_000);
+
+        singleton::set_rev_timestamp_lock(1_700_001_000);
+        let (ws, _cwd_guard) = make_test_workspace(&ws_dir);
+        ws.write().settings.json.is_locked_by_rev_timestamp = Some(true);
+
+        let executor = Git {
+            url: source.to_str().unwrap().into(),
+            spaces_key: "dep".into(),
+            worktree_path: "dep".into(),
+            checkout: git::Checkout::Revision("main".into()),
+            clone: git::Clone::Shallow,
+            is_evaluate_spaces_modules: false,
+            sparse_checkout: None,
+            working_directory: Some(ws_dir.to_str().unwrap().into()),
+        };
+
+        let mut progress = console::Progress::new(console::Console::new_null(), "test", None, None);
+        executor
+            .execute(&mut progress, ws.clone(), "//dep:lib")
+            .unwrap();
+
+        assert_eq!(run_git(&ws_dir.join("dep"), &["rev-parse", "HEAD"]), c1);
     }
 }

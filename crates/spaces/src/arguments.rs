@@ -504,6 +504,7 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
             keep_workspace_on_failure,
             lock,
             locked,
+            locked_by_rev_timestamp,
             sparse_mode,
             sparse_list,
         } => {
@@ -511,6 +512,9 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
             singleton::set_is_checkout();
             if locked {
                 singleton::set_use_locks();
+            }
+            if locked_by_rev_timestamp {
+                singleton::set_locked_by_rev_timestamp();
             }
 
             let is_ci = singleton::get_is_ci().into();
@@ -534,6 +538,7 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
                             rev,
                             clone,
                             sparse_checkout,
+                            locked_by_rev_timestamp,
                         },
                         utils::co::CheckoutArgs {
                             env,
@@ -570,12 +575,22 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
                 .apply_overrides(&args)
                 .context(format_context!("while applying co overrides"))?;
 
+            if args.locked_by_rev_timestamp {
+                if !matches!(checkout, utils::co::Checkout::Repo(_)) {
+                    return Err(format_error!(
+                        "--locked-by-rev-timestamp is only supported for Repo entries in co.spaces.toml"
+                    ));
+                }
+                singleton::set_locked_by_rev_timestamp();
+            }
+
             co::checkout_co(
                 checkout,
                 effective_console,
                 args.name,
                 args.keep_workspace_on_failure,
                 args.lock,
+                args.locked_by_rev_timestamp,
             )
             .context(format_context!("while checking out repo"))?;
         }
@@ -1254,6 +1269,9 @@ This can be used if the repository defines all of its own dependencies."#)]
         /// The workspaces lock rev's will override the rule rev for repos
         #[arg(long)]
         locked: bool,
+        /// Lock dependent branch repos to the timestamp of the top-level repo rev (must be a commit or tag, not a branch).
+        #[arg(long)]
+        locked_by_rev_timestamp: bool,
     },
     #[command(about = r#"
 The shortform version of `checkout` and `checkout-repo`. The details of the command are
