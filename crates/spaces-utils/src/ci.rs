@@ -51,15 +51,17 @@ impl GithubLogGroup {
     fn end_group(&self) -> anyhow::Result<()> {
         if self.is_github && self.is_ci == IsCi::Yes {
             let result = self.console.raw("::endgroup::\n");
-            let prev = ACTIVE_GROUP_DEPTH.fetch_sub(1, Ordering::SeqCst);
-            if prev == 1 {
-                let deferred: Vec<_> = {
-                    let mut guard = DEFERRED_AFTER_GROUP.lock().unwrap();
+            let deferred: Vec<_> = {
+                let mut guard = DEFERRED_AFTER_GROUP.lock().unwrap();
+                let prev = ACTIVE_GROUP_DEPTH.fetch_sub(1, Ordering::SeqCst);
+                if prev == 1 {
                     std::mem::take(&mut *guard)
-                };
-                for callback in deferred {
-                    callback();
+                } else {
+                    Vec::new()
                 }
+            };
+            for callback in deferred {
+                callback();
             }
             result?;
         }
@@ -74,11 +76,13 @@ pub fn after_github_group<F>(f: F)
 where
     F: FnOnce() + Send + 'static,
 {
+    let mut guard = DEFERRED_AFTER_GROUP.lock().unwrap();
     if ACTIVE_GROUP_DEPTH.load(Ordering::SeqCst) > 0 {
-        DEFERRED_AFTER_GROUP.lock().unwrap().push(Box::new(f));
-    } else {
-        f();
+        guard.push(Box::new(f));
+        return;
     }
+    drop(guard);
+    f();
 }
 
 impl Drop for GithubLogGroup {
