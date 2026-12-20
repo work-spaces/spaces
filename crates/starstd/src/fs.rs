@@ -962,16 +962,21 @@ pub fn globals(builder: &mut GlobalsBuilder) {
             return Ok(NoneType);
         }
         let p = std::path::Path::new(path);
-        if !p.exists() {
-            if missing_ok {
-                return Ok(NoneType);
+        let md = match std::fs::symlink_metadata(p) {
+            Ok(md) => md,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if missing_ok {
+                    return Ok(NoneType);
+                }
+                anyhow::bail!("Path does not exist: {}", path);
             }
-            anyhow::bail!("Path does not exist: {}", path);
-        }
-
-        let md = std::fs::symlink_metadata(p).map_err(|err| {
-            format_error!("while reading metadata for path {} because {err:?}", path)
-        })?;
+            Err(err) => {
+                return Err(format_error!(
+                    "while reading metadata for path {} because {err:?}",
+                    path
+                ));
+            }
+        };
 
         if md.is_dir() {
             if recursive {
