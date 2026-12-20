@@ -104,7 +104,7 @@ fn download_and_install(
         .context(format_context!("Failed to get relative path for archive"))?;
 
         let mut http_archive =
-            http_archive::HttpArchive::new(store_path.as_ref(), "unused", archive, "no tools path")
+            http_archive::HttpArchive::new(store_path.as_ref(), "tools", archive, "no tools path")
                 .context(format_context!("Failed to create http archive"))?;
 
         http_archive.allow_gh_for_download(false);

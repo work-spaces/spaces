@@ -65,8 +65,8 @@ SPACES_CHECKOUT_PATH = workspace_get_path_to_checkout()
 
 spaces_add_devutils(
     "spaces0",
-    "v0.22.2",
-    devutils_version = "devutils-v0.1.16",
+    "v0.23.6",
+    devutils_version = "devutils-v0.3.3",
     system_paths = ["/usr/bin", "/bin"],
     is_activate_sccache = not info_is_ci(),
 )

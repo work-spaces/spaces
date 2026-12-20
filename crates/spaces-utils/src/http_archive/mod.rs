@@ -168,10 +168,24 @@ fn label_logger(console: console::Console, label: &str) -> logger::Logger {
     logger::Logger::new(console, label.into())
 }
 
-/// Extracts the filename from a URL for use as a progress bar prefix.
-fn url_to_filename(url: &str) -> &str {
-    let trimmed = url.trim_end_matches('/');
-    trimmed.rsplit('/').next().unwrap_or(trimmed)
+/// Extracts the filename from a URL path for display, excluding query parameters and fragments.
+fn url_to_filename(url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(url) {
+        let path = parsed.path().trim_end_matches('/');
+        if let Some(filename) = path.rsplit('/').next().filter(|name| !name.is_empty()) {
+            return filename.to_string();
+        }
+        return "<archive>".to_string();
+    }
+
+    let without_query_or_fragment = url.split(['?', '#']).next().unwrap_or(url);
+    let trimmed = without_query_or_fragment.trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("<archive>")
+        .to_string()
 }
 
 /// Extracts the host from a URL for display in download messages.
@@ -399,7 +413,7 @@ async fn download_s3(
     }
 
     let progress = console::Progress::new(console.clone(), url, None, None);
-    progress.set_prefix(url_to_filename(url));
+    progress.set_prefix(&url_to_filename(url));
     progress.set_message(&format!("Downloading from s3://{bucket}"));
 
     let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
@@ -522,7 +536,7 @@ pub fn download(
         }
 
         let progress = console::Progress::new(console.clone(), url.as_str(), None, None);
-        progress.set_prefix(url_to_filename(&url));
+        progress.set_prefix(&url_to_filename(&url));
         progress.set_message(&format!("Downloading from {}", url_to_host(&url)));
         let client = build_http_client()?;
         let base_headers = build_headers(headers.as_ref())?;
@@ -1007,6 +1021,17 @@ impl HttpArchive {
             format!("{workspace_directory}/{space_directory}").into()
         };
 
+        let filename = url_to_filename(&self.archive.url);
+        let link_action = match self.archive.link {
+            ArchiveLink::Hard => "Hardlinking",
+            ArchiveLink::Copy => "Copying",
+            ArchiveLink::None => "",
+        };
+        if !link_action.is_empty() {
+            label_logger(console.clone(), self.spaces_key.as_ref())
+                .info(format!("{link_action} {filename} into workspace").as_str());
+        }
+
         let progress = console::Progress::new(
             console.clone(),
             space_directory,
@@ -1095,8 +1120,17 @@ impl HttpArchive {
             .context(anyhow::anyhow!("Failed to create runtime"))?;
 
         let staging = Staging::new(&self.full_path_to_archive)?;
+        let logger = label_logger(console.clone(), self.spaces_key.as_ref());
+        let filename = url_to_filename(&self.archive.url);
 
         if download_required {
+            logger.info(
+                format!(
+                    "Downloading {filename} from {}",
+                    url_to_host(&self.archive.url)
+                )
+                .as_str(),
+            );
             let staging_archive = staging.archive_path.to_string_lossy().to_string();
             if let Some(arguments) = gh::transform_url_to_arguments(
                 self.allow_gh_for_download,
@@ -1106,7 +1140,7 @@ impl HttpArchive {
                 // Create progress bar only for gh download
                 let mut progress_bar =
                     console::Progress::new(console.clone(), self.archive.url.as_ref(), None, None);
-                progress_bar.set_prefix(url_to_filename(&self.archive.url));
+                progress_bar.set_prefix(&filename);
                 progress_bar.set_message(&format!(
                     "Downloading from {}",
                     url_to_host(&self.archive.url)
@@ -1147,9 +1181,16 @@ impl HttpArchive {
             )?;
         }
 
+        logger.info(format!("Hashing {filename}").as_str());
         verify_sha256(&staging.archive_path, self.archive.sha256.as_ref())
             .context(format_context!("while verifying staged archive checksum"))?;
 
+        let extract_action = if self.archive_driver.is_some() {
+            "Extracting"
+        } else {
+            "Copying"
+        };
+        logger.info(format!("{extract_action} {filename}").as_str());
         label_logger(console.clone(), &self.archive.url).debug("Extracting archive");
 
         self.extract_into(
@@ -1227,9 +1268,10 @@ impl HttpArchive {
 
         let mut extracted_files = HashSet::new();
 
+        let filename = url_to_filename(&self.archive.url);
         let progress_bar =
             console::Progress::new(console.clone(), self.archive.url.as_ref(), None, None);
-        progress_bar.set_prefix(url_to_filename(&self.archive.url));
+        progress_bar.set_prefix(&filename);
         progress_bar.set_message("Extracting...");
 
         if self.archive_driver.is_some() {
@@ -1259,7 +1301,7 @@ impl HttpArchive {
             progress.set_finalize_lines(console::make_finalize_line(
                 console::FinalType::Completed,
                 progress.elapsed(),
-                url_to_filename(&self.archive.url),
+                &filename,
             ));
             progress
         } else {
@@ -1279,7 +1321,7 @@ impl HttpArchive {
             progress.set_finalize_lines(console::make_finalize_line(
                 console::FinalType::Completed,
                 progress.elapsed(),
-                url_to_filename(&self.archive.url),
+                &filename,
             ));
             progress
         };

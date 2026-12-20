@@ -1049,7 +1049,7 @@ pub fn run_starlark_modules_in_workspace(
             workspace_arc.clone(),
             sync::SnapshotStage::Checkout,
         )
-        .and_then(|snapshots| {
+        .map(|snapshots| {
             let store_maintenance_status = if singleton::get_is_ci() {
                 None
             } else {
@@ -1058,11 +1058,17 @@ pub fn run_starlark_modules_in_workspace(
                     .ok()
                     .map(|store| store.get_maintenance_status(utils::age::get_now()))
             };
-            sync::emit_checkout_complete_report(
-                console.clone(),
-                snapshots.as_slice(),
-                store_maintenance_status,
-            )
+            let report_console = console.clone();
+            ci::after_github_group(move || {
+                if let Err(error) = sync::emit_checkout_complete_report(
+                    report_console.clone(),
+                    snapshots.as_slice(),
+                    store_maintenance_status,
+                ) {
+                    logger::Logger::new(report_console, "checkout".into())
+                        .warning(format!("Failed to emit checkout report: {error:?}").as_str());
+                }
+            });
         });
 
         if let Err(error) = report_result {
