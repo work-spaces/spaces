@@ -1007,6 +1007,17 @@ impl HttpArchive {
             format!("{workspace_directory}/{space_directory}").into()
         };
 
+        let filename = url_to_filename(&self.archive.url);
+        let link_action = match self.archive.link {
+            ArchiveLink::Hard => "Hardlinking",
+            ArchiveLink::Copy => "Copying",
+            ArchiveLink::None => "",
+        };
+        if !link_action.is_empty() {
+            label_logger(console.clone(), self.spaces_key.as_ref())
+                .info(format!("{link_action} {filename} into workspace").as_str());
+        }
+
         let progress = console::Progress::new(
             console.clone(),
             space_directory,
@@ -1095,8 +1106,11 @@ impl HttpArchive {
             .context(anyhow::anyhow!("Failed to create runtime"))?;
 
         let staging = Staging::new(&self.full_path_to_archive)?;
+        let logger = label_logger(console.clone(), self.spaces_key.as_ref());
+        let filename = url_to_filename(&self.archive.url);
 
         if download_required {
+            logger.info(format!("Downloading {}", self.archive.url).as_str());
             let staging_archive = staging.archive_path.to_string_lossy().to_string();
             if let Some(arguments) = gh::transform_url_to_arguments(
                 self.allow_gh_for_download,
@@ -1147,9 +1161,16 @@ impl HttpArchive {
             )?;
         }
 
+        logger.info(format!("Hashing {filename}").as_str());
         verify_sha256(&staging.archive_path, self.archive.sha256.as_ref())
             .context(format_context!("while verifying staged archive checksum"))?;
 
+        let extract_action = if self.archive_driver.is_some() {
+            "Extracting"
+        } else {
+            "Copying"
+        };
+        logger.info(format!("{extract_action} {filename}").as_str());
         label_logger(console.clone(), &self.archive.url).debug("Extracting archive");
 
         self.extract_into(

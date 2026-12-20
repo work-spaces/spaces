@@ -72,8 +72,8 @@ pub struct MetricsQueryArgs {
     /// Plot height in rows (default: 20).
     #[arg(long, value_name = "ROWS")]
     pub height: Option<usize>,
-    /// Only use ASCII characters. Applied automatically with --ci or when output is not a
-    /// terminal; use --ascii=false to override.
+    /// Only use ASCII characters. Defaults to the configured typography mode;
+    /// use --ascii=true or --ascii=false to override.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
     pub ascii: Option<bool>,
 }
@@ -352,10 +352,10 @@ fn emit_serialized<T: Serialize>(
     console.write_stdout(&text)
 }
 
-/// Chart options derived from the terminal: ASCII when not a TTY (or in ASCII typography
-/// mode) and color only on a TTY without `NO_COLOR`.
+/// Chart options derived from typography mode and terminal: ASCII only in ASCII typography
+/// mode, and color only on a TTY without `NO_COLOR`.
 pub(crate) fn default_plot_options(is_tty: bool) -> PlotOptions {
-    let is_ascii_mode = bootstrap::typography_mode() == bootstrap::TypographyMode::Ascii || !is_tty;
+    let is_ascii_mode = bootstrap::typography_mode() == bootstrap::TypographyMode::Ascii;
     let is_no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
     PlotOptions {
         ascii: is_ascii_mode,

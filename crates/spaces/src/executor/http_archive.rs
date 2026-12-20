@@ -55,6 +55,7 @@ impl HttpArchive {
             })?;
 
         workspace_write_lock.add_member(self.http_archive.get_member());
+        logger.info("Available in workspace");
 
         Ok(())
     }
