@@ -18,7 +18,7 @@ pub const SEARCH_DIR_NAME: &str = ".spaces/search";
 pub const RULES_SEARCH_INDEX_DIR: &str = ".spaces/search/rules";
 const CHECKOUT_FILE_NAME: &str = ".spaces/checkout.spaces.json";
 pub const CHECKOUT_STORE_FILE_NAME: &str = ".spaces/store.spaces.json";
-const BIN_SETTINGS_FILE_NAME: &str = "build/workspace.settings.10.spaces";
+pub const BIN_SETTINGS_FILE_NAME: &str = "build/workspace.settings.10.spaces";
 pub const SPACES_WORKSPACE_ENV_VAR: &str = "SPACES_WORKSPACE";
 const SPACES_HOME_ENV_VAR: &str = "SPACES_ENV_HOME";
 const SPACES_HOME_LEGACY_ENV_VAR: &str = "SPACES_HOME";
@@ -325,7 +325,7 @@ impl BinSettings {
         Ok(())
     }
 
-    fn load(path: &str) -> anyhow::Result<Self> {
+    pub fn load(path: &str) -> anyhow::Result<Self> {
         let bytes = std::fs::read(path).context(format_context!("Failed to read {path:?}"))?;
         let bin_settings = postcard::from_bytes(&bytes)
             .context(format_context!("Failed to deserialize {path:?}"))?;

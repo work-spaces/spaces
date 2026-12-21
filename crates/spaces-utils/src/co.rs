@@ -1495,23 +1495,34 @@ fn query_co_entry_to_doc(entry: &QueryCoEntry) -> crate::search_index::WorkflowD
     }
 }
 
+fn has_sensitive_fields(entries: &[QueryCoEntry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| !entry.env.is_empty() || !entry.store.is_empty() || !entry.script.is_empty())
+}
+
 fn search_query_co_entries_indexed(
     console: &console::Console,
     entries: &[QueryCoEntry],
     keywords: &[Arc<str>],
     limit: usize,
 ) -> anyhow::Result<Vec<ScoredQueryCoEntry>> {
+    let store_path = crate::ws::get_checkout_store_path_as_path();
+    let index_root = crate::ws::get_workflows_search_index_dir(store_path.as_ref());
+    search_query_co_entries_indexed_in_dir(console, entries, keywords, limit, &index_root)
+}
+
+fn search_query_co_entries_indexed_in_dir(
+    console: &console::Console,
+    entries: &[QueryCoEntry],
+    keywords: &[Arc<str>],
+    limit: usize,
+    index_root: &std::path::Path,
+) -> anyhow::Result<Vec<ScoredQueryCoEntry>> {
     use crate::search_index::{WorkflowSearchIndex, prune_old_indexes};
 
     let digest = compute_entries_digest(entries);
-    let store_path = crate::ws::get_checkout_store_path_as_path();
-    let index_root = crate::ws::get_workflows_search_index_dir(store_path.as_ref());
-    let index_dir = index_root.join(&digest);
-
-    let index = if let Ok(Some(existing)) = WorkflowSearchIndex::open_if_fresh(&index_dir, &digest)
-    {
-        existing
-    } else {
+    let index = if has_sensitive_fields(entries) {
         let _progress = console::Progress::new(
             console.clone(),
             "building workflow search index",
@@ -1519,9 +1530,23 @@ fn search_query_co_entries_indexed(
             None,
         );
         let docs: Vec<_> = entries.iter().map(query_co_entry_to_doc).collect();
-        let built = WorkflowSearchIndex::open_or_build(Some(&index_dir), &docs, &digest)?;
-        prune_old_indexes(&index_root, MAX_CACHED_WORKFLOW_INDEXES);
-        built
+        WorkflowSearchIndex::open_or_build(None, &docs, &digest)?
+    } else {
+        let index_dir = index_root.join(&digest);
+        if let Ok(Some(existing)) = WorkflowSearchIndex::open_if_fresh(&index_dir, &digest) {
+            existing
+        } else {
+            let _progress = console::Progress::new(
+                console.clone(),
+                "building workflow search index",
+                None,
+                None,
+            );
+            let docs: Vec<_> = entries.iter().map(query_co_entry_to_doc).collect();
+            let built = WorkflowSearchIndex::open_or_build(Some(&index_dir), &docs, &digest)?;
+            prune_old_indexes(index_root, MAX_CACHED_WORKFLOW_INDEXES);
+            built
+        }
     };
 
     let terms: Vec<&str> = keywords.iter().map(Arc::as_ref).collect();
@@ -1609,9 +1634,9 @@ fn score_entry_for_keywords(entry: &QueryCoEntry, keywords: &[Arc<str>]) -> Opti
 mod tests {
     use super::{
         Checkout, CheckoutArgs, CheckoutRepo, CheckoutRepoArgs, CheckoutWorkflow, QueryCoEntryKind,
-        build_checkout_command_docstring, entry_matches_filter, normalize_query_co_entries,
-        normalize_query_co_entry, score_entry_for_keywords, search_query_co_entries,
-        select_entries_for_list,
+        build_checkout_command_docstring, entry_matches_filter, has_sensitive_fields,
+        normalize_query_co_entries, normalize_query_co_entry, score_entry_for_keywords,
+        search_query_co_entries, search_query_co_entries_indexed_in_dir, select_entries_for_list,
     };
     use crate::search;
     use std::collections::HashMap;
@@ -2250,5 +2275,88 @@ derive-from = "wf"
         );
 
         assert!(docstring.contains("--locked-by-rev-timestamp"));
+    }
+
+    #[test]
+    fn query_co_indexed_search_skips_disk_cache_for_sensitive_fields() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = temp_dir.path().join("workflow_cache");
+        let console = console::Console::new_null();
+
+        let (env_name, env_checkout) = repo_with_fields(
+            "secret-env-repo",
+            "https://example.com/repo",
+            "repo with secret env",
+            &["API_TOKEN=supersecretvalue"],
+            &[],
+            &[],
+            None,
+        );
+        let env_entry = normalize_query_co_entry(&env_name, &env_checkout);
+        assert!(has_sensitive_fields(std::slice::from_ref(&env_entry)));
+
+        let hits = search_query_co_entries_indexed_in_dir(
+            &console,
+            std::slice::from_ref(&env_entry),
+            &[arc("supersecretvalue")],
+            10,
+            &cache_dir,
+        )
+        .expect("search with env field");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.name.as_ref(), "secret-env-repo");
+        assert!(
+            !cache_dir.exists(),
+            "cache dir should not be created when entries have sensitive env/store/script fields"
+        );
+
+        let (store_name, store_checkout) = repo_with_fields(
+            "secret-store-repo",
+            "https://example.com/repo",
+            "repo with secret store",
+            &[],
+            &[("TOKEN", toml::Value::String("storesecret".into()))],
+            &[],
+            None,
+        );
+        let store_entry = normalize_query_co_entry(&store_name, &store_checkout);
+        assert!(has_sensitive_fields(std::slice::from_ref(&store_entry)));
+
+        let hits = search_query_co_entries_indexed_in_dir(
+            &console,
+            std::slice::from_ref(&store_entry),
+            &[arc("storesecret")],
+            10,
+            &cache_dir,
+        )
+        .expect("search with store field");
+        assert_eq!(hits.len(), 1);
+        assert!(!cache_dir.exists());
+
+        let (wf_name, wf_checkout) = (
+            arc("secret-wf"),
+            Checkout::Workflow(CheckoutWorkflow {
+                workflow: None,
+                script: Some(vec![arc("echo scriptsecret")]),
+                env: None,
+                store: None,
+                new_branch: None,
+                create_lock_file: None,
+                help: Some(arc("workflow with script")),
+            }),
+        );
+        let wf_entry = normalize_query_co_entry(&wf_name, &wf_checkout);
+        assert!(has_sensitive_fields(std::slice::from_ref(&wf_entry)));
+
+        let hits = search_query_co_entries_indexed_in_dir(
+            &console,
+            std::slice::from_ref(&wf_entry),
+            &[arc("scriptsecret")],
+            10,
+            &cache_dir,
+        )
+        .expect("search with script field");
+        assert_eq!(hits.len(), 1);
+        assert!(!cache_dir.exists());
     }
 }

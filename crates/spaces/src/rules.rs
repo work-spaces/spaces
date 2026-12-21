@@ -495,6 +495,33 @@ pub fn execute_rule(
     })
 }
 
+fn compute_rules_digest_from_tasks(tasks: &HashMap<Arc<str>, task::Task>) -> Arc<str> {
+    let mut names: Vec<&str> = tasks.keys().map(Arc::as_ref).collect();
+    names.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    let update_len_prefixed = |hasher: &mut blake3::Hasher, value: &str| {
+        hasher.update(&(value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    };
+    hasher.update(&(names.len() as u64).to_le_bytes());
+    for name in names {
+        if let Some(task) = tasks.get(name) {
+            let phase = match task.phase {
+                task::Phase::Checkout => "checkout",
+                _ => "run",
+            };
+            let source = labels::get_source_from_label(task.rule.name.as_ref());
+            let help = task.rule.help.as_deref().unwrap_or("");
+            update_len_prefixed(&mut hasher, name);
+            update_len_prefixed(&mut hasher, task.rule.name.as_ref());
+            update_len_prefixed(&mut hasher, &source);
+            update_len_prefixed(&mut hasher, phase);
+            update_len_prefixed(&mut hasher, help);
+        }
+    }
+    hasher.finalize().to_hex().as_str().into()
+}
+
 #[derive(Debug)]
 pub struct State {
     pub tasks: lock::StateLock<HashMap<Arc<str>, task::Task>>,
@@ -967,9 +994,9 @@ impl State {
         })?;
 
         let serde_tasks = self.tasks.read().clone();
+        let rules_digest = compute_rules_digest_from_tasks(&serde_tasks);
         let tasks_json = serde_json::to_string(&serde_tasks)
             .map_err(|e| format_error!("Failed to encode {e}"))?;
-        let rules_digest: Arc<str> = blake3::hash(tasks_json.as_bytes()).to_hex().as_str().into();
         {
             let mut ws = workspace.write();
             ws.settings.bin.tasks_json = tasks_json.into();
@@ -979,36 +1006,9 @@ impl State {
         Ok(())
     }
 
-    fn compute_rules_digest(&self, workspace: &WorkspaceArc) -> Arc<str> {
-        {
-            let ws = workspace.read();
-            if let Some(digest) = &ws.settings.json.rules_digest {
-                return digest.clone();
-            }
-            if !ws.settings.bin.tasks_json.is_empty() {
-                return blake3::hash(ws.settings.bin.tasks_json.as_bytes())
-                    .to_hex()
-                    .as_str()
-                    .into();
-            }
-        }
+    fn compute_rules_digest(&self) -> Arc<str> {
         let tasks = self.tasks.read();
-        let mut names: Vec<&str> = tasks.keys().map(Arc::as_ref).collect();
-        names.sort_unstable();
-        let mut hasher = blake3::Hasher::new();
-        for name in names {
-            if let Some(task) = tasks.get(name) {
-                hasher.update(name.as_bytes());
-                hasher.update(&[0]);
-                hasher.update(format!("{:?}", task.phase).as_bytes());
-                hasher.update(&[0]);
-                if let Some(help) = &task.rule.help {
-                    hasher.update(help.as_bytes());
-                }
-                hasher.update(&[1]);
-            }
-        }
-        hasher.finalize().to_hex().as_str().into()
+        compute_rules_digest_from_tasks(&tasks)
     }
 
     fn open_or_build_rule_search_index(
@@ -1017,19 +1017,16 @@ impl State {
         workspace: &WorkspaceArc,
     ) -> anyhow::Result<utils::search_index::RuleSearchIndex> {
         let index_path = utils::ws::get_rules_search_index_path();
-        let digest = self.compute_rules_digest(workspace);
-
-        {
-            let mut ws = workspace.write();
-            if ws.settings.json.rules_digest.as_deref() != Some(digest.as_ref()) {
-                ws.settings.json.rules_digest = Some(digest.clone());
-                let _ = ws.settings.save_json();
-            }
-        }
+        let digest = self.compute_rules_digest();
 
         if let Ok(Some(existing)) =
             utils::search_index::RuleSearchIndex::open_if_fresh(&index_path, digest.as_ref())
         {
+            let mut ws = workspace.write();
+            if ws.settings.json.rules_digest.as_deref() != Some(digest.as_ref()) {
+                ws.settings.json.rules_digest = Some(digest);
+                let _ = ws.settings.save_json();
+            }
             return Ok(existing);
         }
 
@@ -1037,9 +1034,10 @@ impl State {
         let _progress =
             console::Progress::new(console.clone(), "building search index", None, None);
 
-        let docs: Vec<utils::search_index::RuleDocument> = {
+        let (digest, docs): (Arc<str>, Vec<utils::search_index::RuleDocument>) = {
             let tasks = self.tasks.read();
-            tasks
+            let digest = compute_rules_digest_from_tasks(&tasks);
+            let docs = tasks
                 .values()
                 .map(|task| utils::search_index::RuleDocument {
                     name: task.rule.name.to_string(),
@@ -1050,10 +1048,25 @@ impl State {
                         _ => utils::search_index::RulePhase::Run,
                     },
                 })
-                .collect()
+                .collect();
+            (digest, docs)
         };
 
-        utils::search_index::RuleSearchIndex::build_atomic(&index_path, &docs, digest.as_ref())
+        let index = utils::search_index::RuleSearchIndex::build_atomic(
+            &index_path,
+            &docs,
+            digest.as_ref(),
+        )?;
+
+        {
+            let mut ws = workspace.write();
+            if ws.settings.json.rules_digest.as_deref() != Some(digest.as_ref()) {
+                ws.settings.json.rules_digest = Some(digest);
+                let _ = ws.settings.save_json();
+            }
+        }
+
+        Ok(index)
     }
 
     fn show_tasks(
