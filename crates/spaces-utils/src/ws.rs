@@ -161,6 +161,8 @@ pub struct Member {
     pub url: Arc<str>,             // Full url used to reference the member
     pub rev: Arc<str>,             // git tag or rev or sha256
     pub version: Option<Arc<str>>, // version e.g. 1.0.0
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_path: Option<Arc<str>>, // extracted path in the spaces store
 }
 
 impl Member {
@@ -494,34 +496,39 @@ impl JsonSettings {
         Ok(())
     }
 
-    pub fn get_path_to_member(&self, member_requirment: &MemberRequirement) -> Option<Arc<str>> {
-        let entry_option = self.members.get(&member_requirment.get_hash_key());
-        let path_option = entry_option.map(|member_entries| {
-            let mut path_option = None;
-            for member in member_entries {
-                match &member_requirment.required {
-                    Some(RequiredType::Revision(rev)) => {
-                        if member.rev == *rev {
-                            path_option = Some(member.path.clone());
-                            break;
-                        }
-                    }
-                    Some(RequiredType::SemVer(semver)) => {
-                        if member.is_semver_match(semver.as_ref()) {
-                            path_option = Some(member.path.clone());
-                            break;
-                        }
-                    }
-                    None => {
-                        path_option = Some(member.path.clone());
-                        break;
+    fn find_member(&self, member_requirement: &MemberRequirement) -> Option<&Member> {
+        let member_entries = self.members.get(&member_requirement.get_hash_key())?;
+        for member in member_entries {
+            match &member_requirement.required {
+                Some(RequiredType::Revision(rev)) => {
+                    if member.rev == *rev {
+                        return Some(member);
                     }
                 }
+                Some(RequiredType::SemVer(semver)) => {
+                    if member.is_semver_match(semver.as_ref()) {
+                        return Some(member);
+                    }
+                }
+                None => {
+                    return Some(member);
+                }
             }
-            path_option
-        });
+        }
+        None
+    }
 
-        path_option.flatten()
+    pub fn get_path_to_member(&self, member_requirement: &MemberRequirement) -> Option<Arc<str>> {
+        self.find_member(member_requirement)
+            .map(|member| member.path.clone())
+    }
+
+    pub fn get_store_path_to_member(
+        &self,
+        member_requirement: &MemberRequirement,
+    ) -> Option<Arc<str>> {
+        self.find_member(member_requirement)
+            .and_then(|member| member.store_path.clone())
     }
 
     pub fn get_member_from_module_path(&self, module_path: Arc<str>) -> Option<&Member> {
@@ -841,5 +848,130 @@ mod tests {
 
         let reparsed: JsonSettings = serde_json::from_str(&serialized_enabled).unwrap();
         assert_eq!(reparsed.is_locked_by_rev_timestamp, Some(true));
+    }
+
+    #[test]
+    fn get_store_path_to_member_matches_url_semver_and_revision() {
+        let mut settings = JsonSettings::default();
+        let url: Arc<str> = "https://example.com/tool-3.31.0.tar.gz".into();
+        settings.members.insert(
+            url.clone(),
+            vec![
+                Member {
+                    path: "tool_v3_30".into(),
+                    url: url.clone(),
+                    rev: "sha_330".into(),
+                    version: Some("3.30.0".into()),
+                    store_path: Some("/store/tool-3.30.0_files".into()),
+                },
+                Member {
+                    path: "tool_v3_31".into(),
+                    url: url.clone(),
+                    rev: "sha_331".into(),
+                    version: Some("3.31.0".into()),
+                    store_path: Some("/store/tool-3.31.0_files".into()),
+                },
+            ],
+        );
+
+        let no_store_url: Arc<str> = "https://github.com/example/repo.git".into();
+        settings.members.insert(
+            no_store_url.clone(),
+            vec![Member {
+                path: "repo".into(),
+                url: no_store_url.clone(),
+                rev: "main".into(),
+                version: None,
+                store_path: None,
+            }],
+        );
+
+        // Match by URL alone returns the first entry
+        assert_eq!(
+            settings
+                .get_store_path_to_member(&MemberRequirement {
+                    url: url.clone(),
+                    required: None,
+                })
+                .as_deref(),
+            Some("/store/tool-3.30.0_files")
+        );
+
+        // Match by SemVer
+        assert_eq!(
+            settings
+                .get_store_path_to_member(&MemberRequirement {
+                    url: url.clone(),
+                    required: Some(RequiredType::SemVer("^3.31.0".into())),
+                })
+                .as_deref(),
+            Some("/store/tool-3.31.0_files")
+        );
+
+        // Match by Revision
+        assert_eq!(
+            settings
+                .get_store_path_to_member(&MemberRequirement {
+                    url: url.clone(),
+                    required: Some(RequiredType::Revision("sha_331".into())),
+                })
+                .as_deref(),
+            Some("/store/tool-3.31.0_files")
+        );
+
+        // No matching version returns None
+        assert_eq!(
+            settings.get_store_path_to_member(&MemberRequirement {
+                url,
+                required: Some(RequiredType::SemVer("^4.0.0".into())),
+            }),
+            None
+        );
+
+        // Unknown URL returns None
+        assert_eq!(
+            settings.get_store_path_to_member(&MemberRequirement {
+                url: "https://example.com/missing.tar.gz".into(),
+                required: None,
+            }),
+            None
+        );
+
+        // Member with store_path: None returns None for store path lookup, Some for workspace path
+        let git_req = MemberRequirement {
+            url: no_store_url,
+            required: None,
+        };
+        assert_eq!(
+            settings.get_path_to_member(&git_req).as_deref(),
+            Some("repo")
+        );
+        assert_eq!(settings.get_store_path_to_member(&git_req), None);
+    }
+
+    #[test]
+    fn member_store_path_is_backwards_compatible() {
+        let legacy_member_json = r#"{
+            "path": "my_tool",
+            "url": "https://example.com/tool.tar.gz",
+            "rev": "abc123",
+            "version": "1.0.0"
+        }"#;
+        let parsed: Member = serde_json::from_str(legacy_member_json).unwrap();
+        assert_eq!(parsed.store_path, None);
+
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("store_path"));
+
+        let mut with_store_path = parsed;
+        with_store_path.store_path = Some("/tmp/store/tool_files".into());
+        let serialized_with = serde_json::to_string(&with_store_path).unwrap();
+        assert!(serialized_with.contains("\"store_path\":\"/tmp/store/tool_files\""));
+
+        let reparsed: Member = serde_json::from_str(&serialized_with).unwrap();
+        assert_eq!(
+            reparsed.store_path.as_deref(),
+            Some("/tmp/store/tool_files")
+        );
     }
 }

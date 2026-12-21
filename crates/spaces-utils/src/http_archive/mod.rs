@@ -957,6 +957,7 @@ impl HttpArchive {
             url: self.archive.url.clone(),
             rev: self.archive.sha256.clone(),
             version: self.archive.version.clone(),
+            store_path: Some(self.get_path_to_extracted_files().into()),
         }
     }
 
@@ -990,6 +991,10 @@ impl HttpArchive {
         space_directory: &str,
         link_set: &mut HashSet<Arc<str>>,
     ) -> anyhow::Result<()> {
+        if self.archive.link == ArchiveLink::None {
+            return Ok(());
+        }
+
         //construct a list of files to link
         let mut files = Vec::new();
         let all_files = self
@@ -1025,12 +1030,10 @@ impl HttpArchive {
         let link_action = match self.archive.link {
             ArchiveLink::Hard => "Hardlinking",
             ArchiveLink::Copy => "Copying",
-            ArchiveLink::None => "",
+            ArchiveLink::None => unreachable!("handled by early return"),
         };
-        if !link_action.is_empty() {
-            label_logger(console.clone(), self.spaces_key.as_ref())
-                .info(format!("{link_action} {filename} into workspace").as_str());
-        }
+        label_logger(console.clone(), self.spaces_key.as_ref())
+            .info(format!("{link_action} {filename} into workspace").as_str());
 
         let progress = console::Progress::new(
             console.clone(),
@@ -1069,22 +1072,16 @@ impl HttpArchive {
                             .unwrap_or(&full_target_path);
                         let _ = link_set.insert(workspace_path_to_target.into());
 
-                        let make_read_only = if self.archive.link == ArchiveLink::Hard {
-                            crate::copy::MakeReadOnly::Yes
-                        } else {
-                            crate::copy::MakeReadOnly::No
-                        };
-
                         crate::copy::create_link(
                             full_target_path.clone(),
                             source.clone(),
-                            make_read_only,
+                            crate::copy::MakeReadOnly::No,
                             Some(&mut soft_links),
                             self.archive.link.clone(),
                         )
                         .context(format_context!("hard link {full_target_path} -> {source}",))?;
                     }
-                    ArchiveLink::None => (),
+                    ArchiveLink::None => unreachable!("handled by early return"),
                 }
             } else {
                 label_logger(console.clone(), "hardlink").warning(
@@ -1326,17 +1323,7 @@ impl HttpArchive {
             progress
         };
 
-        for file in extracted_files.iter() {
-            let file_path = files_path.join(file.as_str());
-            let metadata = std::fs::metadata(file_path.as_path())
-                .context(format_context!("Failed to get metadata for {file_path:?}"))?;
-
-            let mut permissions: std::fs::Permissions = metadata.permissions();
-            permissions.set_readonly(true);
-            std::fs::set_permissions(file_path.as_path(), permissions).context(format_context!(
-                "Failed to set permissions for {file_path:?}"
-            ))?;
-        }
+        set_extracted_files_readonly(files_path, &extracted_files)?;
 
         Self::save_files_json_to_path(
             json_path,
@@ -1519,6 +1506,28 @@ pub fn check_downloaded_archive(path_to_archive: &std::path::Path) -> anyhow::Re
         return Err(format_error!("No files are available in the archive"));
     }
 
+    Ok(())
+}
+
+fn set_extracted_files_readonly(
+    files_path: &std::path::Path,
+    extracted_files: &HashSet<String>,
+) -> anyhow::Result<()> {
+    for file in extracted_files.iter() {
+        let file_path = files_path.join(file.as_str());
+        let metadata = std::fs::symlink_metadata(file_path.as_path())
+            .context(format_context!("Failed to get metadata for {file_path:?}"))?;
+
+        if metadata.file_type().is_symlink() || metadata.is_dir() {
+            continue;
+        }
+
+        let mut permissions: std::fs::Permissions = metadata.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(file_path.as_path(), permissions).context(format_context!(
+            "Failed to set permissions for {file_path:?}"
+        ))?;
+    }
     Ok(())
 }
 
@@ -1916,6 +1925,166 @@ mod tests {
         assert!(
             !has_staging,
             "staging dir should be cleaned up after success"
+        );
+        assert!(
+            std::fs::symlink_metadata(final_files.join("tool.bin"))
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "extracted single file should be read-only immediately after sync"
+        );
+    }
+
+    #[test]
+    fn test_set_extracted_files_readonly_skips_symlinks_and_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let files_dir = temp.path();
+
+        let regular = files_dir.join("regular.txt");
+        std::fs::write(&regular, b"content").unwrap();
+
+        let subdir = files_dir.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+
+        let target = files_dir.join("target.txt");
+        std::fs::write(&target, b"target").unwrap();
+
+        let valid_link = files_dir.join("valid_link");
+        let dangling_link = files_dir.join("dangling_link");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, &valid_link).unwrap();
+            std::os::unix::fs::symlink("does_not_exist", &dangling_link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = (&valid_link, &dangling_link);
+        }
+
+        let mut extracted_files = HashSet::new();
+        extracted_files.insert("regular.txt".to_string());
+        extracted_files.insert("subdir".to_string());
+        #[cfg(unix)]
+        {
+            extracted_files.insert("valid_link".to_string());
+            extracted_files.insert("dangling_link".to_string());
+        }
+
+        set_extracted_files_readonly(files_dir, &extracted_files).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&regular)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "regular file should be set read-only"
+        );
+        assert!(
+            !std::fs::symlink_metadata(&target)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "symlink target should not have its permissions modified through a symlink"
+        );
+        assert!(
+            !std::fs::symlink_metadata(&subdir)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "directory should not be set read-only"
+        );
+    }
+
+    #[test]
+    fn test_create_links_none_skips_files_json_and_leaves_link_set_empty() {
+        let temp_store = tempfile::tempdir().unwrap();
+        let archive = Archive {
+            url: "https://example.com/tool-1.0.0.tar.gz".into(),
+            sha256: "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9".into(),
+            link: ArchiveLink::None,
+            ..Default::default()
+        };
+        let http_archive =
+            HttpArchive::new(temp_store.path().to_str().unwrap(), "tool", &archive, ".").unwrap();
+
+        // Ensure files.json does not exist so create_links would fail if it tried to read it.
+        assert!(!std::path::Path::new(&http_archive.get_path_to_extracted_files_json()).exists());
+
+        let mut link_set = HashSet::new();
+        http_archive
+            .create_links(
+                console::Console::new_null(),
+                temp_store.path().to_str().unwrap(),
+                "tool",
+                &mut link_set,
+            )
+            .unwrap();
+
+        assert!(link_set.is_empty());
+    }
+
+    #[test]
+    fn test_get_member_populates_store_path() {
+        let temp_store = tempfile::tempdir().unwrap();
+
+        // Archive with link = None
+        let archive_none = Archive {
+            url: "https://example.com/cmake-3.31.0.tar.gz".into(),
+            sha256: "abc123".into(),
+            version: Some("3.31.0".into()),
+            link: ArchiveLink::None,
+            ..Default::default()
+        };
+        let http_archive_none = HttpArchive::new(
+            temp_store.path().to_str().unwrap(),
+            "cmake",
+            &archive_none,
+            ".",
+        )
+        .unwrap();
+        let member_none = http_archive_none.get_member();
+        assert_eq!(
+            member_none.store_path.as_deref(),
+            Some(http_archive_none.get_path_to_extracted_files().as_str())
+        );
+
+        // Explicit filename override
+        let archive_filename = Archive {
+            url: "https://example.com/download".into(),
+            filename: Some("custom.tar.gz".into()),
+            sha256: "def456".into(),
+            ..Default::default()
+        };
+        let http_archive_filename = HttpArchive::new(
+            temp_store.path().to_str().unwrap(),
+            "custom",
+            &archive_filename,
+            ".",
+        )
+        .unwrap();
+        let member_filename = http_archive_filename.get_member();
+        assert_eq!(
+            member_filename.store_path.as_deref(),
+            Some(http_archive_filename.get_path_to_extracted_files().as_str())
+        );
+
+        // Non-archive single-file download
+        let single_file = Archive {
+            url: "https://example.com/tool.bin".into(),
+            sha256: "789ghi".into(),
+            ..Default::default()
+        };
+        let http_archive_single = HttpArchive::new(
+            temp_store.path().to_str().unwrap(),
+            "single",
+            &single_file,
+            ".",
+        )
+        .unwrap();
+        let member_single = http_archive_single.get_member();
+        assert_eq!(
+            member_single.store_path.as_deref(),
+            Some(http_archive_single.get_path_to_extracted_files().as_str())
         );
     }
 
