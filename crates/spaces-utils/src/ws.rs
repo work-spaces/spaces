@@ -14,6 +14,8 @@ pub const SPACES_LOGS_NAME: &str = ".spaces/logs";
 pub const METRICS_DIR_NAME: &str = ".spaces/metrics";
 pub const PERF_METRICS_FILE_NAME: &str = "spaces.perf.jsonl";
 pub const SETTINGS_FILE_NAME: &str = ".spaces/settings.spaces.json";
+pub const SEARCH_DIR_NAME: &str = ".spaces/search";
+pub const RULES_SEARCH_INDEX_DIR: &str = ".spaces/search/rules";
 const CHECKOUT_FILE_NAME: &str = ".spaces/checkout.spaces.json";
 pub const CHECKOUT_STORE_FILE_NAME: &str = ".spaces/store.spaces.json";
 const BIN_SETTINGS_FILE_NAME: &str = "build/workspace.settings.10.spaces";
@@ -98,6 +100,14 @@ pub fn get_checkout_store_path() -> Arc<str> {
 
 pub fn get_checkout_store_path_as_path() -> Arc<std::path::Path> {
     std::path::Path::new(get_checkout_store_path().as_ref()).into()
+}
+
+pub fn get_rules_search_index_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(RULES_SEARCH_INDEX_DIR)
+}
+
+pub fn get_workflows_search_index_dir(store_path: &std::path::Path) -> std::path::PathBuf {
+    store_path.join("search").join("workflows")
 }
 
 pub fn get_spaces_tools_path(store_path: &str) -> Arc<str> {
@@ -391,6 +401,8 @@ pub struct JsonSettings {
     #[serde(default = "get_unknown_version")]
     pub spaces_version: Arc<str>,
     pub digest: Option<Arc<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_digest: Option<Arc<str>>,
     #[serde(default)]
     pub scanned_modules: HashSet<Arc<str>>,
     pub order: Vec<Arc<str>>,
@@ -436,6 +448,7 @@ impl JsonSettings {
             is_use_locks: None,
             is_locked_by_rev_timestamp: None,
             digest: None,
+            rules_digest: None,
             scanned_modules: HashSet::new(),
             members: HashMap::new(),
             assets: HashMap::new(),
@@ -450,7 +463,7 @@ impl JsonSettings {
         }
     }
 
-    fn load(path: &str) -> anyhow::Result<Self> {
+    pub fn load(path: &str) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)
             .context(format_context!("Failed to read load order file {path}"))?;
         let settings: JsonSettings = serde_json::from_str(content.as_str())

@@ -155,6 +155,7 @@ struct QueryCoEntry {
 
 #[derive(Debug, Clone)]
 struct ScoredQueryCoEntry {
+    #[cfg_attr(not(test), allow(dead_code))]
     score: isize,
     entry: QueryCoEntry,
 }
@@ -769,7 +770,8 @@ impl QueryCoCommand {
                     return Err(format_error!("--limit must be greater than 0"));
                 }
 
-                let results = search_query_co_entries(&entries, keywords, *limit);
+                let results =
+                    search_query_co_entries_indexed(&console, &entries, keywords, *limit)?;
                 if results.is_empty() {
                     console.error(
                         "No Results",
@@ -1420,6 +1422,130 @@ fn matches_simple_text_filter(entry: &QueryCoEntry, raw_filter: &str) -> Option<
     Some(true)
 }
 
+const MAX_CACHED_WORKFLOW_INDEXES: usize = 5;
+
+fn compute_entries_digest(entries: &[QueryCoEntry]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for entry in entries {
+        hasher.update(entry.name.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(entry.kind.as_str().as_bytes());
+        hasher.update(&[0]);
+        if let Some(v) = &entry.workflow {
+            hasher.update(v.as_bytes());
+        }
+        hasher.update(&[0]);
+        for s in &entry.script {
+            hasher.update(s.as_bytes());
+            hasher.update(&[0]);
+        }
+        if let Some(v) = &entry.url {
+            hasher.update(v.as_bytes());
+        }
+        hasher.update(&[0]);
+        if let Some(v) = &entry.rev {
+            hasher.update(v.as_bytes());
+        }
+        hasher.update(&[0]);
+        if let Some(v) = &entry.rule_name {
+            hasher.update(v.as_bytes());
+        }
+        hasher.update(&[0]);
+        if let Some(v) = &entry.clone_mode {
+            hasher.update(v.as_bytes());
+        }
+        hasher.update(&[0]);
+        if let Some(v) = &entry.help {
+            hasher.update(v.as_bytes());
+        }
+        hasher.update(&[0]);
+        for e in &entry.env {
+            hasher.update(e.as_bytes());
+            hasher.update(&[0]);
+        }
+        for (k, v) in &entry.store {
+            hasher.update(k.as_bytes());
+            hasher.update(b"=");
+            hasher.update(v.as_bytes());
+            hasher.update(&[0]);
+        }
+        for b in &entry.new_branch {
+            hasher.update(b.as_bytes());
+            hasher.update(&[0]);
+        }
+        hasher.update(&[1]);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn query_co_entry_to_doc(entry: &QueryCoEntry) -> crate::search_index::WorkflowDocument {
+    crate::search_index::WorkflowDocument {
+        name: entry.name.to_string(),
+        kind: entry.kind.as_str().to_string(),
+        workflow: entry.workflow.as_deref().map(str::to_string),
+        script: entry.script.iter().map(|s| s.to_string()).collect(),
+        url: entry.url.as_deref().map(str::to_string),
+        rev: entry.rev.as_deref().map(str::to_string),
+        rule_name: entry.rule_name.as_deref().map(str::to_string),
+        clone_mode: entry.clone_mode.clone(),
+        help: entry.help.as_deref().map(str::to_string),
+        env: entry.env.iter().map(|s| s.to_string()).collect(),
+        store: entry.store.clone(),
+        new_branch: entry.new_branch.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn search_query_co_entries_indexed(
+    console: &console::Console,
+    entries: &[QueryCoEntry],
+    keywords: &[Arc<str>],
+    limit: usize,
+) -> anyhow::Result<Vec<ScoredQueryCoEntry>> {
+    use crate::search_index::{WorkflowSearchIndex, prune_old_indexes};
+
+    let digest = compute_entries_digest(entries);
+    let store_path = crate::ws::get_checkout_store_path_as_path();
+    let index_root = crate::ws::get_workflows_search_index_dir(store_path.as_ref());
+    let index_dir = index_root.join(&digest);
+
+    let index = if let Ok(Some(existing)) = WorkflowSearchIndex::open_if_fresh(&index_dir, &digest)
+    {
+        existing
+    } else {
+        let _progress = console::Progress::new(
+            console.clone(),
+            "building workflow search index",
+            None,
+            None,
+        );
+        let docs: Vec<_> = entries.iter().map(query_co_entry_to_doc).collect();
+        let built = WorkflowSearchIndex::open_or_build(Some(&index_dir), &docs, &digest)?;
+        prune_old_indexes(&index_root, MAX_CACHED_WORKFLOW_INDEXES);
+        built
+    };
+
+    let terms: Vec<&str> = keywords.iter().map(Arc::as_ref).collect();
+    let hits = index.search(&terms, limit)?;
+
+    let by_name: HashMap<&str, &QueryCoEntry> = entries
+        .iter()
+        .map(|entry| (entry.name.as_ref(), entry))
+        .collect();
+
+    Ok(hits
+        .into_iter()
+        .filter_map(|hit| {
+            by_name
+                .get(hit.name.as_str())
+                .map(|entry| ScoredQueryCoEntry {
+                    score: (hit.score * 1000.0) as isize,
+                    entry: (*entry).clone(),
+                })
+        })
+        .collect())
+}
+
+#[cfg(test)]
 fn search_query_co_entries(
     entries: &[QueryCoEntry],
     keywords: &[Arc<str>],
@@ -1453,6 +1579,7 @@ fn search_query_co_entries(
     top_matches
 }
 
+#[cfg(test)]
 fn score_entry_for_keywords(entry: &QueryCoEntry, keywords: &[Arc<str>]) -> Option<isize> {
     let mut total_score: isize = 0;
     let mut matched_terms = 0usize;

@@ -392,8 +392,36 @@ fn execute_query_command(
     effective_console: console::Console,
 ) -> anyhow::Result<()> {
     singleton::set_execution_phase(task::Phase::Inspect);
-    if let utils::query::QueryCommand::Search { query, .. } = &command {
+    if let utils::query::QueryCommand::Search {
+        query,
+        deps,
+        checkout,
+        limit,
+    } = &command
+    {
         telemetry::record_search(telemetry::SearchScope::Rules, query);
+
+        // Fast path: when `--deps` is not requested and the persisted rules search
+        // index matches `rules_digest` in `.spaces/settings.spaces.json`, serve the
+        // query directly without reading `workspace.settings.10.spaces` or evaluating
+        // Starlark modules.
+        if !*deps
+            && let Ok(json_settings) = utils::ws::JsonSettings::load(utils::ws::SETTINGS_FILE_NAME)
+            && let Some(digest) = json_settings.rules_digest.as_deref()
+            && let Ok(Some(index)) = utils::search_index::RuleSearchIndex::open_if_fresh(
+                &utils::ws::get_rules_search_index_path(),
+                digest,
+            )
+        {
+            let terms: Vec<&str> = query.iter().map(Arc::as_ref).collect();
+            let hits = index.search(&utils::search_index::RuleSearchOptions {
+                query_terms: &terms,
+                include_checkout: *checkout,
+                limit: *limit,
+            })?;
+            utils::query::emit_rule_search_hits(&effective_console, query, &hits)?;
+            return Ok(());
+        }
     }
     singleton::set_query_command(command.clone());
 

@@ -308,8 +308,9 @@ impl QueryCommand {
                 compute_serialization: true,
                 compute_graph: false,
             },
-            QueryCommand::Search { deps, .. } => QueryContextConfig {
-                compute_expanded_deps: *deps,
+            QueryCommand::Search { .. } => QueryContextConfig {
+                // `--deps` globs are expanded lazily only for the top matched rules.
+                compute_expanded_deps: false,
                 compute_serialization: false,
                 compute_graph: false,
             },
@@ -603,11 +604,54 @@ LOCKS = {
 
 // ---------------------------------------------------------------------------
 // Internal helpers
+/// Render Tantivy `RuleSearchHit`s using the standard `spaces query search` output format.
+pub fn emit_rule_search_hits(
+    console: &console::Console,
+    query: &[Arc<str>],
+    hits: &[crate::search_index::RuleSearchHit],
+) -> anyhow::Result<()> {
+    if hits.is_empty() {
+        console.error("No Results", "No matching rules found")?;
+        return Ok(());
+    }
+
+    console.emit_lines(console::components::h3(
+        "Search Results (least relevant to most relevant)",
+    ));
+    for hit in hits {
+        emit_styled_rule(
+            console,
+            &hit.name,
+            &hit.source,
+            &hit.help,
+            None,
+            None,
+            Some(query),
+        );
+    }
+
+    if let Some(best) = hits.last() {
+        console.emit_lines(console::components::h3("Run Best Match:"));
+        let mut command = console::Line::default();
+        command.push(console::components::code(format!(
+            "spaces run {}",
+            best.name
+        )));
+        console.emit_line(command);
+        console.emit_line(console::Line::default());
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 const HASHTAG_MATCH_SCORE: isize = 5_000;
+#[cfg(test)]
 const INTERNAL_RESULT_SCORE_DIVISOR: isize = 10;
 
+#[cfg(test)]
 fn help_hashtags(help_text: &str) -> Vec<&str> {
     help_text
         .match_indices('#')
@@ -621,6 +665,7 @@ fn help_hashtags(help_text: &str) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(test)]
 fn keyword_matches_hashtag(keyword: &str, hashtag: &str) -> bool {
     keyword
         .strip_prefix('#')
@@ -628,6 +673,7 @@ fn keyword_matches_hashtag(keyword: &str, hashtag: &str) -> bool {
         .eq_ignore_ascii_case(hashtag)
 }
 
+#[cfg(test)]
 fn score_rule_for_search(raw_name: &str, help_text: &str, search_terms: &[&str]) -> Option<isize> {
     if search_terms.is_empty() {
         return Some(1000);
@@ -1635,137 +1681,83 @@ impl QueryCommand {
                 checkout,
                 limit,
             } => {
-                #[derive(Serialize)]
-                struct ScoredInfo {
-                    source: String,
-                    help: String,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    deps: Option<Vec<ExpandedDep>>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    targets: Option<Vec<Arc<str>>>,
-                }
-
-                struct Scored {
-                    score: isize,
-                    name: Arc<str>,
-                    info: ScoredInfo,
-                }
-
-                let mut scored: Vec<Scored> = Vec::new();
-
-                // Separate query terms into filters and search terms
-                // - Terms starting with "//" are prefix filters for rule names
-                // - Terms containing "/" are substring filters for source paths
-                // - Terms containing ":" are substring filters for rule names
-                // - Other terms are fuzzy-searched against name and help text
-                let mut prefix_filters: Vec<&str> = Vec::new();
-                let mut path_filters: Vec<&str> = Vec::new();
-                let mut search_terms: Vec<&str> = Vec::new();
-
-                for q in query.iter() {
-                    let term = q.as_ref();
-                    if term.starts_with("//") {
-                        prefix_filters.push(term);
-                    } else if term.contains('/') || term.contains(':') {
-                        path_filters.push(term);
-                    } else {
-                        search_terms.push(term);
-                    }
-                }
-
-                let mut score_rule = |qr: &QueryRule| {
-                    let raw_name = qr.rule.name.as_ref();
-                    let help_text = qr.rule.help.as_deref().unwrap_or("");
-
-                    // Apply hard filters first - rule must pass all of these
-
-                    // Filter 1: Rule name must start with "//" prefix if specified
-                    for prefix in &prefix_filters {
-                        if !raw_name.starts_with(prefix) {
-                            return;
-                        }
-                    }
-
-                    // Filter 2: Source path must contain "/" pattern if specified
-                    for path_pattern in &path_filters {
-                        if !raw_name.contains(path_pattern) {
-                            return;
-                        }
-                    }
-
-                    let Some(final_score) =
-                        score_rule_for_search(raw_name, help_text, &search_terms)
-                    else {
-                        return;
-                    };
-
-                    let (rule_deps, rule_targets) = if *deps {
-                        (qr.expanded_deps.clone(), Some(extract_targets(&qr.rule)))
-                    } else {
-                        (None, None)
-                    };
-
-                    scored.push(Scored {
-                        score: final_score,
-                        name: qr.rule.name.clone(),
-                        info: ScoredInfo {
-                            source: qr.source.clone(),
-                            help: help_text.to_string(),
-                            deps: rule_deps,
-                            targets: rule_targets,
-                        },
-                    });
+                use crate::search_index::{
+                    RuleDocument, RulePhase, RuleSearchIndex, RuleSearchOptions,
                 };
+
+                let mut docs = Vec::with_capacity(
+                    ctx.run_rules.len()
+                        + if *checkout {
+                            ctx.checkout_rules.len()
+                        } else {
+                            0
+                        },
+                );
+                let mut by_name: IndexMap<&str, &QueryRule> = IndexMap::new();
 
                 if *checkout {
                     for qr in &ctx.checkout_rules {
-                        score_rule(qr);
+                        docs.push(RuleDocument {
+                            name: qr.rule.name.to_string(),
+                            source: qr.source.clone(),
+                            help: qr.rule.help.as_deref().unwrap_or("").to_string(),
+                            phase: RulePhase::Checkout,
+                        });
+                        by_name.insert(qr.rule.name.as_ref(), qr);
                     }
                 }
                 for qr in &ctx.run_rules {
-                    score_rule(qr);
+                    docs.push(RuleDocument {
+                        name: qr.rule.name.to_string(),
+                        source: qr.source.clone(),
+                        help: qr.rule.help.as_deref().unwrap_or("").to_string(),
+                        phase: RulePhase::Run,
+                    });
+                    by_name.insert(qr.rule.name.as_ref(), qr);
                 }
 
-                // Sort by score ascending (lowest first), then by name length, then alphabetically
-                // This puts best matches at the bottom of the terminal output
-                scored.sort_by(|a, b| {
-                    a.score
-                        .cmp(&b.score)
-                        .then_with(|| b.name.len().cmp(&a.name.len()))
-                        .then_with(|| b.name.cmp(&a.name))
-                });
+                let index = RuleSearchIndex::build_in_ram(&docs)?;
+                let terms: Vec<&str> = query.iter().map(Arc::as_ref).collect();
+                let hits = index.search(&RuleSearchOptions {
+                    query_terms: &terms,
+                    include_checkout: *checkout,
+                    limit: *limit,
+                })?;
 
-                // Take the top N results from the end (highest scores)
-                let top: IndexMap<Arc<str>, ScoredInfo> = scored
-                    .into_iter()
-                    .rev()
-                    .take(*limit)
-                    .rev()
-                    .map(|s| (s.name, s.info))
-                    .collect();
-
-                if top.is_empty() {
+                if hits.is_empty() {
                     console.error("No Results", "No matching rules found")?;
                 } else {
                     console.emit_lines(console::components::h3(
                         "Search Results (least relevant to most relevant)",
                     ));
-                    for (name, info) in &top {
+                    for hit in &hits {
+                        let (rule_deps, rule_targets) = if *deps {
+                            if let Some(qr) = by_name.get(hit.name.as_str()) {
+                                (qr.expanded_deps.as_ref(), Some(extract_targets(&qr.rule)))
+                            } else {
+                                (None, None)
+                            }
+                        } else {
+                            (None, None)
+                        };
                         emit_styled_rule(
                             &console,
-                            name.as_ref(),
-                            &info.source,
-                            &info.help,
-                            info.deps.as_ref(),
-                            info.targets.as_ref(),
+                            &hit.name,
+                            &hit.source,
+                            &hit.help,
+                            rule_deps,
+                            rule_targets.as_ref(),
                             Some(query.as_slice()),
                         );
                     }
 
-                    if let Some((best_name, _)) = top.iter().next_back() {
+                    if let Some(best) = hits.last() {
                         console.emit_lines(console::components::h3("Run Best Match:"));
                         let mut command = console::Line::default();
-                        command.push(console::components::code(format!("spaces run {best_name}")));
+                        command.push(console::components::code(format!(
+                            "spaces run {}",
+                            best.name
+                        )));
                         console.emit_line(command);
                         console.emit_line(console::Line::default());
                     }
