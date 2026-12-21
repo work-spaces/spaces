@@ -1052,19 +1052,30 @@ impl State {
             (digest, docs)
         };
 
-        let index = utils::search_index::RuleSearchIndex::build_atomic(
+        let index = match utils::search_index::RuleSearchIndex::build_atomic(
             &index_path,
             &docs,
             digest.as_ref(),
-        )?;
-
-        {
-            let mut ws = workspace.write();
-            if ws.settings.json.rules_digest.as_deref() != Some(digest.as_ref()) {
-                ws.settings.json.rules_digest = Some(digest);
-                let _ = ws.settings.save_json();
+        ) {
+            Ok(built) => {
+                let mut ws = workspace.write();
+                if ws.settings.json.rules_digest.as_deref() != Some(digest.as_ref()) {
+                    ws.settings.json.rules_digest = Some(digest);
+                    let _ = ws.settings.save_json();
+                }
+                built
             }
-        }
+            Err(err) => {
+                logger::Logger::new(console.clone(), "search".into()).warning(
+                    format!(
+                        "Failed to persist rule search index to {}; falling back to in-memory index: {err}",
+                        index_path.display()
+                    )
+                    .as_str(),
+                );
+                utils::search_index::RuleSearchIndex::build_in_ram(&docs)?
+            }
+        };
 
         Ok(index)
     }
@@ -1105,11 +1116,19 @@ impl State {
 
             let globs = changes::glob::Globs::new_with_includes(filter);
             let has_help_only = singleton::get_inspect_options().has_help;
+            let allowed_names: HashSet<&str> = self
+                .sorted
+                .iter()
+                .map(|node_index| self.graph.get_task(*node_index))
+                .collect();
 
             // `hits` are sorted least -> most relevant; reverse so best matches come first.
             for hit in hits.into_iter().rev() {
                 if task_info_list.len() >= 10 {
                     break;
+                }
+                if !allowed_names.contains(hit.name.as_str()) {
+                    continue;
                 }
                 let expected_phase = match phase {
                     task::Phase::Checkout => utils::search_index::RulePhase::Checkout,
@@ -1128,6 +1147,11 @@ impl State {
                 };
                 if has_help_only && task.rule.help.is_none() {
                     continue;
+                }
+
+                if console_level == console::Level::Debug {
+                    let task_yaml = serde_yaml::to_string(&task).unwrap_or_default();
+                    console.debug(task.rule.name.as_ref(), &task_yaml)?;
                 }
 
                 let help = task

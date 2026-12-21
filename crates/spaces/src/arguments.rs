@@ -436,6 +436,10 @@ fn execute_query_command(
         limit,
     } = &command
     {
+        if *limit == 0 {
+            return Err(format_error!("--limit must be greater than 0"));
+        }
+
         telemetry::record_search(telemetry::SearchScope::Rules, query);
 
         // Fast path: when `--deps` is not requested, `--rescan` is not set, and the
