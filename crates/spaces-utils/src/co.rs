@@ -155,6 +155,7 @@ struct QueryCoEntry {
 
 #[derive(Debug, Clone)]
 struct ScoredQueryCoEntry {
+    #[cfg_attr(not(test), allow(dead_code))]
     score: isize,
     entry: QueryCoEntry,
 }
@@ -769,7 +770,8 @@ impl QueryCoCommand {
                     return Err(format_error!("--limit must be greater than 0"));
                 }
 
-                let results = search_query_co_entries(&entries, keywords, *limit);
+                let results =
+                    search_query_co_entries_indexed(&console, &entries, keywords, *limit)?;
                 if results.is_empty() {
                     console.error(
                         "No Results",
@@ -1420,6 +1422,155 @@ fn matches_simple_text_filter(entry: &QueryCoEntry, raw_filter: &str) -> Option<
     Some(true)
 }
 
+const MAX_CACHED_WORKFLOW_INDEXES: usize = 5;
+
+fn hash_list_len(hasher: &mut blake3::Hasher, len: usize) {
+    hasher.update(&(len as u64).to_le_bytes());
+}
+
+fn hash_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    match value {
+        Some(v) => {
+            hasher.update(&[1]);
+            hash_bytes(hasher, v.as_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
+fn compute_entries_digest(entries: &[QueryCoEntry]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hash_list_len(&mut hasher, entries.len());
+    for entry in entries {
+        hash_bytes(&mut hasher, entry.name.as_bytes());
+        hash_bytes(&mut hasher, entry.kind.as_str().as_bytes());
+        hash_opt_str(&mut hasher, entry.workflow.as_deref());
+        hash_list_len(&mut hasher, entry.script.len());
+        for s in &entry.script {
+            hash_bytes(&mut hasher, s.as_bytes());
+        }
+        hash_opt_str(&mut hasher, entry.url.as_deref());
+        hash_opt_str(&mut hasher, entry.rev.as_deref());
+        hash_opt_str(&mut hasher, entry.rule_name.as_deref());
+        hash_opt_str(&mut hasher, entry.clone_mode.as_deref());
+        hash_opt_str(&mut hasher, entry.help.as_deref());
+        hash_list_len(&mut hasher, entry.env.len());
+        for e in &entry.env {
+            hash_bytes(&mut hasher, e.as_bytes());
+        }
+        hash_list_len(&mut hasher, entry.store.len());
+        for (k, v) in &entry.store {
+            hash_bytes(&mut hasher, k.as_bytes());
+            hash_bytes(&mut hasher, v.as_bytes());
+        }
+        hash_list_len(&mut hasher, entry.new_branch.len());
+        for b in &entry.new_branch {
+            hash_bytes(&mut hasher, b.as_bytes());
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn query_co_entry_to_doc(entry: &QueryCoEntry) -> crate::search_index::WorkflowDocument {
+    crate::search_index::WorkflowDocument {
+        name: entry.name.to_string(),
+        kind: entry.kind.as_str().to_string(),
+        workflow: entry.workflow.as_deref().map(str::to_string),
+        script: entry.script.iter().map(|s| s.to_string()).collect(),
+        url: entry.url.as_deref().map(str::to_string),
+        rev: entry.rev.as_deref().map(str::to_string),
+        rule_name: entry.rule_name.as_deref().map(str::to_string),
+        clone_mode: entry.clone_mode.clone(),
+        help: entry.help.as_deref().map(str::to_string),
+        env: entry.env.iter().map(|s| s.to_string()).collect(),
+        store: entry.store.clone(),
+        new_branch: entry.new_branch.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn has_sensitive_fields(entries: &[QueryCoEntry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| !entry.env.is_empty() || !entry.store.is_empty() || !entry.script.is_empty())
+}
+
+fn search_query_co_entries_indexed(
+    console: &console::Console,
+    entries: &[QueryCoEntry],
+    keywords: &[Arc<str>],
+    limit: usize,
+) -> anyhow::Result<Vec<ScoredQueryCoEntry>> {
+    let store_path = crate::ws::get_checkout_store_path_as_path();
+    let index_root = crate::ws::get_workflows_search_index_dir(store_path.as_ref());
+    search_query_co_entries_indexed_in_dir(console, entries, keywords, limit, &index_root)
+}
+
+fn search_query_co_entries_indexed_in_dir(
+    console: &console::Console,
+    entries: &[QueryCoEntry],
+    keywords: &[Arc<str>],
+    limit: usize,
+    index_root: &std::path::Path,
+) -> anyhow::Result<Vec<ScoredQueryCoEntry>> {
+    use crate::search_index::{WorkflowSearchIndex, prune_old_indexes};
+
+    let digest = compute_entries_digest(entries);
+    let index = if has_sensitive_fields(entries) {
+        let _progress = console::Progress::new(
+            console.clone(),
+            "building workflow search index",
+            None,
+            None,
+        );
+        let docs: Vec<_> = entries.iter().map(query_co_entry_to_doc).collect();
+        WorkflowSearchIndex::open_or_build(None, &docs, &digest)?
+    } else {
+        let index_dir = index_root.join(&digest);
+        if let Ok(Some(existing)) = WorkflowSearchIndex::open_if_fresh(&index_dir, &digest) {
+            existing
+        } else {
+            let _progress = console::Progress::new(
+                console.clone(),
+                "building workflow search index",
+                None,
+                None,
+            );
+            let docs: Vec<_> = entries.iter().map(query_co_entry_to_doc).collect();
+            let built = WorkflowSearchIndex::open_or_build(Some(&index_dir), &docs, &digest)?;
+            prune_old_indexes(index_root, MAX_CACHED_WORKFLOW_INDEXES);
+            built
+        }
+    };
+
+    let terms: Vec<&str> = keywords.iter().map(Arc::as_ref).collect();
+    let hits = index.search(&terms, limit)?;
+
+    let by_name: HashMap<&str, &QueryCoEntry> = entries
+        .iter()
+        .map(|entry| (entry.name.as_ref(), entry))
+        .collect();
+
+    Ok(hits
+        .into_iter()
+        .filter_map(|hit| {
+            by_name
+                .get(hit.name.as_str())
+                .map(|entry| ScoredQueryCoEntry {
+                    score: (hit.score * 1000.0) as isize,
+                    entry: (*entry).clone(),
+                })
+        })
+        .collect())
+}
+
+#[cfg(test)]
 fn search_query_co_entries(
     entries: &[QueryCoEntry],
     keywords: &[Arc<str>],
@@ -1453,6 +1604,7 @@ fn search_query_co_entries(
     top_matches
 }
 
+#[cfg(test)]
 fn score_entry_for_keywords(entry: &QueryCoEntry, keywords: &[Arc<str>]) -> Option<isize> {
     let mut total_score: isize = 0;
     let mut matched_terms = 0usize;
@@ -1482,8 +1634,9 @@ fn score_entry_for_keywords(entry: &QueryCoEntry, keywords: &[Arc<str>]) -> Opti
 mod tests {
     use super::{
         Checkout, CheckoutArgs, CheckoutRepo, CheckoutRepoArgs, CheckoutWorkflow, QueryCoEntryKind,
-        build_checkout_command_docstring, entry_matches_filter, normalize_query_co_entries,
-        normalize_query_co_entry, score_entry_for_keywords, search_query_co_entries,
+        build_checkout_command_docstring, compute_entries_digest, entry_matches_filter,
+        has_sensitive_fields, normalize_query_co_entries, normalize_query_co_entry,
+        score_entry_for_keywords, search_query_co_entries, search_query_co_entries_indexed_in_dir,
         select_entries_for_list,
     };
     use crate::search;
@@ -2123,5 +2276,148 @@ derive-from = "wf"
         );
 
         assert!(docstring.contains("--locked-by-rev-timestamp"));
+    }
+
+    #[test]
+    fn query_co_indexed_search_skips_disk_cache_for_sensitive_fields() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = temp_dir.path().join("workflow_cache");
+        let console = console::Console::new_null();
+
+        let (env_name, env_checkout) = repo_with_fields(
+            "secret-env-repo",
+            "https://example.com/repo",
+            "repo with secret env",
+            &["API_TOKEN=supersecretvalue"],
+            &[],
+            &[],
+            None,
+        );
+        let env_entry = normalize_query_co_entry(&env_name, &env_checkout);
+        assert!(has_sensitive_fields(std::slice::from_ref(&env_entry)));
+
+        let hits = search_query_co_entries_indexed_in_dir(
+            &console,
+            std::slice::from_ref(&env_entry),
+            &[arc("supersecretvalue")],
+            10,
+            &cache_dir,
+        )
+        .expect("search with env field");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.name.as_ref(), "secret-env-repo");
+        assert!(
+            !cache_dir.exists(),
+            "cache dir should not be created when entries have sensitive env/store/script fields"
+        );
+
+        let (store_name, store_checkout) = repo_with_fields(
+            "secret-store-repo",
+            "https://example.com/repo",
+            "repo with secret store",
+            &[],
+            &[("TOKEN", toml::Value::String("storesecret".into()))],
+            &[],
+            None,
+        );
+        let store_entry = normalize_query_co_entry(&store_name, &store_checkout);
+        assert!(has_sensitive_fields(std::slice::from_ref(&store_entry)));
+
+        let hits = search_query_co_entries_indexed_in_dir(
+            &console,
+            std::slice::from_ref(&store_entry),
+            &[arc("storesecret")],
+            10,
+            &cache_dir,
+        )
+        .expect("search with store field");
+        assert_eq!(hits.len(), 1);
+        assert!(!cache_dir.exists());
+
+        let (wf_name, wf_checkout) = (
+            arc("secret-wf"),
+            Checkout::Workflow(CheckoutWorkflow {
+                workflow: None,
+                script: Some(vec![arc("echo scriptsecret")]),
+                env: None,
+                store: None,
+                new_branch: None,
+                create_lock_file: None,
+                help: Some(arc("workflow with script")),
+            }),
+        );
+        let wf_entry = normalize_query_co_entry(&wf_name, &wf_checkout);
+        assert!(has_sensitive_fields(std::slice::from_ref(&wf_entry)));
+
+        let hits = search_query_co_entries_indexed_in_dir(
+            &console,
+            std::slice::from_ref(&wf_entry),
+            &[arc("scriptsecret")],
+            10,
+            &cache_dir,
+        )
+        .expect("search with script field");
+        assert_eq!(hits.len(), 1);
+        assert!(!cache_dir.exists());
+    }
+
+    #[test]
+    fn compute_entries_digest_respects_field_and_list_boundaries() {
+        let (name_a, checkout_a) = repo_with_fields(
+            "repo",
+            "https://example.com/repo",
+            "help",
+            &["FLAG=value"],
+            &[],
+            &[],
+            None,
+        );
+        let (name_b, checkout_b) = repo_with_fields(
+            "repo",
+            "https://example.com/repo",
+            "help",
+            &[],
+            &[("FLAG", toml::Value::String("value".into()))],
+            &[],
+            None,
+        );
+
+        let entry_a = normalize_query_co_entry(&name_a, &checkout_a);
+        let entry_b = normalize_query_co_entry(&name_b, &checkout_b);
+        assert_ne!(
+            compute_entries_digest(&[entry_a]),
+            compute_entries_digest(&[entry_b]),
+            "moving FLAG=value from env to store must produce distinct digests"
+        );
+
+        let wf_a = normalize_query_co_entry(
+            &arc("wf"),
+            &Checkout::Workflow(CheckoutWorkflow {
+                workflow: Some(arc("a")),
+                script: Some(vec![arc("b")]),
+                env: None,
+                store: None,
+                new_branch: None,
+                create_lock_file: None,
+                help: None,
+            }),
+        );
+        let wf_b = normalize_query_co_entry(
+            &arc("wf"),
+            &Checkout::Workflow(CheckoutWorkflow {
+                workflow: None,
+                script: Some(vec![arc("a"), arc("b")]),
+                env: None,
+                store: None,
+                new_branch: None,
+                create_lock_file: None,
+                help: None,
+            }),
+        );
+        assert_ne!(
+            compute_entries_digest(&[wf_a]),
+            compute_entries_digest(&[wf_b]),
+            "shifting items between optional workflow and script list must produce distinct digests"
+        );
     }
 }

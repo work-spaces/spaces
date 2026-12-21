@@ -387,13 +387,83 @@ fn is_in_workspace() -> anyhow::Result<bool> {
     Ok(workspace::Workspace::find_workspace_root(current_working_directory.as_ref()).is_ok())
 }
 
+fn is_workspace_rules_cache_fresh(json_settings: &utils::ws::JsonSettings) -> bool {
+    if json_settings.is_scanned != Some(true) {
+        return false;
+    }
+
+    for module_path in &json_settings.scanned_modules {
+        if !std::path::Path::new(module_path.as_ref()).exists() {
+            return false;
+        }
+    }
+
+    let Ok(bin_settings) = utils::ws::BinSettings::load(utils::ws::BIN_SETTINGS_FILE_NAME) else {
+        return false;
+    };
+
+    if bin_settings.is_always_evaluate
+        || bin_settings.star_files.is_empty()
+        || bin_settings.env_json.is_empty()
+        || bin_settings.tasks_json.is_empty()
+    {
+        return false;
+    }
+
+    for (module_path, bin_detail) in &bin_settings.star_files {
+        let mod_path = std::path::Path::new(module_path.as_ref());
+        if !mod_path.exists() {
+            return false;
+        }
+        let modified = utils::changes::get_modified_time(mod_path.metadata());
+        if utils::changes::is_modified(modified, bin_detail.modified) {
+            return false;
+        }
+    }
+
+    true
+}
+
 fn execute_query_command(
     command: utils::query::QueryCommand,
     effective_console: console::Console,
 ) -> anyhow::Result<()> {
     singleton::set_execution_phase(task::Phase::Inspect);
-    if let utils::query::QueryCommand::Search { query, .. } = &command {
+    if let utils::query::QueryCommand::Search {
+        query,
+        deps,
+        checkout,
+        limit,
+    } = &command
+    {
+        if *limit == 0 {
+            return Err(format_error!("--limit must be greater than 0"));
+        }
+
         telemetry::record_search(telemetry::SearchScope::Rules, query);
+
+        // Fast path: when `--deps` is not requested, `--rescan` is not set, and the
+        // workspace rule inputs are still fresh against persisted settings, serve the
+        // query directly from the cached rules search index without evaluating Starlark.
+        if !*deps
+            && !singleton::get_is_rescan()
+            && let Ok(json_settings) = utils::ws::JsonSettings::load(utils::ws::SETTINGS_FILE_NAME)
+            && is_workspace_rules_cache_fresh(&json_settings)
+            && let Some(digest) = json_settings.rules_digest.as_deref()
+            && let Ok(Some(index)) = utils::search_index::RuleSearchIndex::open_if_fresh(
+                &utils::ws::get_rules_search_index_path(),
+                digest,
+            )
+        {
+            let terms: Vec<&str> = query.iter().map(Arc::as_ref).collect();
+            let hits = index.search(&utils::search_index::RuleSearchOptions {
+                query_terms: &terms,
+                include_checkout: *checkout,
+                limit: *limit,
+            })?;
+            utils::query::emit_rule_search_hits(&effective_console, query, &hits)?;
+            return Ok(());
+        }
     }
     singleton::set_query_command(command.clone());
 

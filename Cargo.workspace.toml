@@ -28,6 +28,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 metrics = "0.24"
 metrics-util = { version = "0.20", default-features = false, features = ["registry"] }
+tantivy = { version = "0.27", default-features = false, features = ["mmap"] }
 strum = { version = "0.26", features = ["derive"] }
 indexmap = { version = "2", features = ["serde"] }
 

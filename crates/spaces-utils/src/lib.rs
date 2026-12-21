@@ -29,6 +29,7 @@ pub mod rcache;
 pub mod rule;
 pub mod sandbox;
 pub mod search;
+pub mod search_index;
 pub mod shell;
 pub mod store;
 pub mod suggest;

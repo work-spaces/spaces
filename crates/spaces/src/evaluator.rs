@@ -1545,6 +1545,79 @@ fn execute_tasks(
                 .context(format_context!("Failed to debug sorted tasks"))?;
 
             if let Some(query_command) = singleton::get_query_command() {
+                if let query::QueryCommand::Search {
+                    ref query,
+                    deps,
+                    checkout,
+                    limit,
+                } = query_command
+                {
+                    let index = rules::open_or_build_rule_search_index(&console, &workspace)
+                        .context(format_context!("Failed to open or build rule search index"))?;
+                    let terms: Vec<&str> = query.iter().map(Arc::as_ref).collect();
+                    let hits = index.search(&utils::search_index::RuleSearchOptions {
+                        query_terms: &terms,
+                        include_checkout: checkout,
+                        limit,
+                    })?;
+
+                    let matched_names: std::collections::HashSet<&str> =
+                        hits.iter().map(|h| h.name.as_str()).collect();
+                    let dep_config = query::QueryContextConfig {
+                        compute_expanded_deps: deps,
+                        compute_serialization: false,
+                        compute_graph: false,
+                    };
+
+                    let mut checkout_rules = Vec::new();
+                    if checkout {
+                        for task in &rules::get_checkout_rules() {
+                            if matched_names.contains(task.rule.name.as_ref()) {
+                                checkout_rules.push(
+                                    build_query_rule(
+                                        console.clone(),
+                                        &workspace,
+                                        task,
+                                        &dep_config,
+                                    )
+                                    .context(
+                                        format_context!(
+                                            "Failed to build QueryRule for {}",
+                                            task.rule.name
+                                        ),
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+
+                    let mut run_rules = Vec::new();
+                    for task in &rules::get_run_rules() {
+                        if matched_names.contains(task.rule.name.as_ref()) {
+                            run_rules.push(
+                                build_query_rule(console.clone(), &workspace, task, &dep_config)
+                                    .context(format_context!(
+                                        "Failed to build QueryRule for {}",
+                                        task.rule.name
+                                    ))?,
+                            );
+                        }
+                    }
+
+                    let relative_invoked_path = workspace.read().relative_invoked_path.clone();
+                    singleton::set_query_context(query::QueryContext {
+                        checkout_rules,
+                        run_rules,
+                        checkout_git_tasks: Vec::new(),
+                        assign_from_arg_env: Vec::new(),
+                        command_line_store: Vec::new(),
+                        relative_invoked_path,
+                        graph: None,
+                        search_hits: Some(hits),
+                    });
+                    return Ok(IsSaveBin::No);
+                }
+
                 let config = query_command.required_config();
                 let ctx = build_query_context(console.clone(), workspace.clone(), &config)
                     .context(format_context!("Failed to build query context"))?;
@@ -1950,6 +2023,7 @@ fn build_query_context(
         command_line_store,
         relative_invoked_path,
         graph,
+        search_hits: None,
     })
 }
 

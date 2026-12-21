@@ -9,7 +9,6 @@ blake3 = "1"
 walkdir = "2"
 glob-match = "0.2"
 levenshtein = "1"
-sublime_fuzzy = "0.7"
 reflink-copy = "0.1"
 symlink = "0.1"
 reqwest = { version = "0.12", default-features = false, features = [
@@ -58,6 +57,7 @@ starlark.workspace = true
 url.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tantivy.workspace = true
 termtree = "0.5"
 
 [dev-dependencies]

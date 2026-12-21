@@ -495,6 +495,33 @@ pub fn execute_rule(
     })
 }
 
+fn compute_rules_digest_from_tasks(tasks: &HashMap<Arc<str>, task::Task>) -> Arc<str> {
+    let mut names: Vec<&str> = tasks.keys().map(Arc::as_ref).collect();
+    names.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    let update_len_prefixed = |hasher: &mut blake3::Hasher, value: &str| {
+        hasher.update(&(value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    };
+    hasher.update(&(names.len() as u64).to_le_bytes());
+    for name in names {
+        if let Some(task) = tasks.get(name) {
+            let phase = match task.phase {
+                task::Phase::Checkout => "checkout",
+                _ => "run",
+            };
+            let source = labels::get_source_from_label(task.rule.name.as_ref());
+            let help = task.rule.help.as_deref().unwrap_or("");
+            update_len_prefixed(&mut hasher, name);
+            update_len_prefixed(&mut hasher, task.rule.name.as_ref());
+            update_len_prefixed(&mut hasher, &source);
+            update_len_prefixed(&mut hasher, phase);
+            update_len_prefixed(&mut hasher, help);
+        }
+    }
+    hasher.finalize().to_hex().as_str().into()
+}
+
 #[derive(Debug)]
 pub struct State {
     pub tasks: lock::StateLock<HashMap<Arc<str>, task::Task>>,
@@ -967,11 +994,90 @@ impl State {
         })?;
 
         let serde_tasks = self.tasks.read().clone();
-        workspace.write().settings.bin.tasks_json = serde_json::to_string(&serde_tasks)
-            .map_err(|e| format_error!("Failed to encode {e}"))?
-            .into();
+        let rules_digest = compute_rules_digest_from_tasks(&serde_tasks);
+        let tasks_json = serde_json::to_string(&serde_tasks)
+            .map_err(|e| format_error!("Failed to encode {e}"))?;
+        {
+            let mut ws = workspace.write();
+            ws.settings.bin.tasks_json = tasks_json.into();
+            ws.settings.json.rules_digest = Some(rules_digest);
+        }
 
         Ok(())
+    }
+
+    fn compute_rules_digest(&self) -> Arc<str> {
+        let tasks = self.tasks.read();
+        compute_rules_digest_from_tasks(&tasks)
+    }
+
+    fn open_or_build_rule_search_index(
+        &self,
+        console: &console::Console,
+        workspace: &WorkspaceArc,
+    ) -> anyhow::Result<utils::search_index::RuleSearchIndex> {
+        let index_path = utils::ws::get_rules_search_index_path();
+        let digest = self.compute_rules_digest();
+
+        if let Ok(Some(existing)) =
+            utils::search_index::RuleSearchIndex::open_if_fresh(&index_path, digest.as_ref())
+        {
+            let mut ws = workspace.write();
+            if ws.settings.json.rules_digest.as_deref() != Some(digest.as_ref()) {
+                ws.settings.json.rules_digest = Some(digest);
+                let _ = ws.settings.save_json();
+            }
+            return Ok(existing);
+        }
+
+        let _timer = telemetry::time_step("search_index.build");
+        let _progress =
+            console::Progress::new(console.clone(), "building search index", None, None);
+
+        let (digest, docs): (Arc<str>, Vec<utils::search_index::RuleDocument>) = {
+            let tasks = self.tasks.read();
+            let digest = compute_rules_digest_from_tasks(&tasks);
+            let docs = tasks
+                .values()
+                .map(|task| utils::search_index::RuleDocument {
+                    name: task.rule.name.to_string(),
+                    source: labels::get_source_from_label(task.rule.name.as_ref()),
+                    help: task.rule.help.as_deref().unwrap_or("").to_string(),
+                    phase: match task.phase {
+                        task::Phase::Checkout => utils::search_index::RulePhase::Checkout,
+                        _ => utils::search_index::RulePhase::Run,
+                    },
+                })
+                .collect();
+            (digest, docs)
+        };
+
+        let index = match utils::search_index::RuleSearchIndex::build_atomic(
+            &index_path,
+            &docs,
+            digest.as_ref(),
+        ) {
+            Ok(built) => {
+                let mut ws = workspace.write();
+                if ws.settings.json.rules_digest.as_deref() != Some(digest.as_ref()) {
+                    ws.settings.json.rules_digest = Some(digest);
+                    let _ = ws.settings.save_json();
+                }
+                built
+            }
+            Err(err) => {
+                logger::Logger::new(console.clone(), "search".into()).warning(
+                    format!(
+                        "Failed to persist rule search index to {}; falling back to in-memory index: {err}",
+                        index_path.display()
+                    )
+                    .as_str(),
+                );
+                utils::search_index::RuleSearchIndex::build_in_ram(&docs)?
+            }
+        };
+
+        Ok(index)
     }
 
     fn show_tasks(
@@ -995,16 +1101,128 @@ impl State {
             targets: Option<Vec<Arc<str>>>,
         }
 
-        // When fuzzy matching, collect (score, task_name) pairs so we can
-        // keep only the top matches.
-        struct ScoredTask {
-            score: isize,
-            name: Arc<str>,
-            info: TaskInfo,
-        }
-        let mut scored_tasks: Vec<ScoredTask> = Vec::new();
         let mut task_info_list: HashMap<Arc<str>, _> = std::collections::HashMap::new();
         let console_level = console.get_level();
+
+        // When fuzzy matching, delegate to the shared Tantivy RuleSearchIndex.
+        if let Some(query) = fuzzy_query {
+            let index = self.open_or_build_rule_search_index(&console, &workspace)?;
+            let query_terms: Vec<&str> = query.split_whitespace().collect();
+            let hits = index.search(&utils::search_index::RuleSearchOptions {
+                query_terms: &query_terms,
+                include_checkout: phase == task::Phase::Checkout,
+                limit: 0,
+            })?;
+
+            let globs = changes::glob::Globs::new_with_includes(filter);
+            let has_help_only = singleton::get_inspect_options().has_help;
+            let allowed_names: HashSet<&str> = self
+                .sorted
+                .iter()
+                .map(|node_index| self.graph.get_task(*node_index))
+                .collect();
+
+            // `hits` are sorted least -> most relevant; reverse so best matches come first.
+            for hit in hits.into_iter().rev() {
+                if task_info_list.len() >= 10 {
+                    break;
+                }
+                if !allowed_names.contains(hit.name.as_str()) {
+                    continue;
+                }
+                let expected_phase = match phase {
+                    task::Phase::Checkout => utils::search_index::RulePhase::Checkout,
+                    _ => utils::search_index::RulePhase::Run,
+                };
+                if hit.phase != expected_phase {
+                    continue;
+                }
+                if !filter.is_empty()
+                    && !globs.is_match(hit.name.strip_prefix("//").unwrap_or(&hit.name))
+                {
+                    continue;
+                }
+                let Some(task) = tasks.get(hit.name.as_str()) else {
+                    continue;
+                };
+                if has_help_only && task.rule.help.is_none() {
+                    continue;
+                }
+
+                if console_level == console::Level::Debug {
+                    let task_yaml = serde_yaml::to_string(&task).unwrap_or_default();
+                    console.debug(task.rule.name.as_ref(), &task_yaml)?;
+                }
+
+                let help = task
+                    .rule
+                    .help
+                    .clone()
+                    .map(|e| e.as_ref().to_string())
+                    .unwrap_or("<Not Provided>".to_string());
+
+                let mut display_name = task.rule.name.as_ref();
+                if let Some(strip_prefix) = strip_prefix.as_ref()
+                    && let Some(stripped) = display_name.strip_prefix(strip_prefix.as_ref())
+                {
+                    display_name = stripped.strip_prefix('/').unwrap_or(stripped);
+                }
+
+                let (deps, targets) = if console_level <= console::Level::Message {
+                    let mut dep_strings: Vec<Arc<str>> = Vec::new();
+                    let mut target_strings: Vec<Arc<str>> = Vec::new();
+                    if let Some(targets) = task.rule.targets.as_ref() {
+                        for target in targets {
+                            let target_str = match target {
+                                targets::Target::File(file_name) => file_name,
+                                targets::Target::Directory(dir_name) => dir_name,
+                            };
+                            target_strings.push(target_str.clone());
+                        }
+                    }
+                    for rule_name in task.collect_rule_deps() {
+                        dep_strings.push(rule_name);
+                    }
+                    let dep_globs = task.collects_glob_deps(&tasks);
+                    let mut progress = console::Progress::new(
+                        console.clone(),
+                        "inspecting deps globs",
+                        None,
+                        None,
+                    );
+                    let files = workspace
+                        .read()
+                        .inspect_inputs(&mut progress, &dep_globs, changes::IsAllowNoEntries::Yes)
+                        .context(format_context!("Failed to inspect deps globs"))?;
+                    dep_strings.extend(files.into_iter().map(|e| format!("//{e}").into()));
+                    (Some(dep_strings), Some(target_strings))
+                } else {
+                    (None, None)
+                };
+
+                task_info_list.insert(
+                    display_name.into(),
+                    TaskInfo {
+                        help,
+                        source: hit.source,
+                        deps,
+                        targets,
+                    },
+                );
+            }
+
+            if console_level != console::Level::Debug {
+                if task_info_list.is_empty() {
+                    console.error("No Results", "No matching rules available")?;
+                } else {
+                    let task_info_list_yaml =
+                        serde_yaml::to_string(&task_info_list).unwrap_or_default();
+                    console.write(&task_info_list_yaml)?;
+                }
+            }
+
+            return Ok(());
+        }
 
         let glob_logger = logger::Logger::new(console.clone(), "glob".into());
         for node_index in self.sorted.iter() {
@@ -1089,43 +1307,16 @@ impl State {
 
                     let source = labels::get_source_from_label(task_name);
 
-                    if let Some(query) = fuzzy_query {
-                        // Score the task name against the fuzzy query
-                        if let Some(match_result) = sublime_fuzzy::best_match(query, task_name) {
-                            scored_tasks.push(ScoredTask {
-                                score: match_result.score(),
-                                name: task_name.into(),
-                                info: TaskInfo {
-                                    help,
-                                    source,
-                                    deps,
-                                    targets,
-                                },
-                            });
-                        }
-                    } else {
-                        task_info_list.insert(
-                            task_name.into(),
-                            TaskInfo {
-                                help,
-                                source,
-                                deps,
-                                targets,
-                            },
-                        );
-                    }
+                    task_info_list.insert(
+                        task_name.into(),
+                        TaskInfo {
+                            help,
+                            source,
+                            deps,
+                            targets,
+                        },
+                    );
                 }
-            }
-        }
-
-        if fuzzy_query.is_some() {
-            // Sort by score descending so the best matches come first
-            scored_tasks.sort_by_key(|b| std::cmp::Reverse(b.score));
-
-            // Only show the top matching targets (top 10)
-            let top_count = 10.min(scored_tasks.len());
-            for scored in scored_tasks.into_iter().take(top_count) {
-                task_info_list.insert(scored.name, scored.info);
             }
         }
 
@@ -1494,6 +1685,14 @@ pub fn get_run_targets(has_help: HasHelp) -> anyhow::Result<Vec<Arc<str>>> {
 pub fn export_tasks_as_mardown(path: &str) -> anyhow::Result<()> {
     let state = get_state().read();
     state.export_tasks_as_markdown(path)
+}
+
+pub fn open_or_build_rule_search_index(
+    console: &console::Console,
+    workspace: &WorkspaceArc,
+) -> anyhow::Result<utils::search_index::RuleSearchIndex> {
+    let state = get_state().read();
+    state.open_or_build_rule_search_index(console, workspace)
 }
 
 pub fn update_tasks_digests(

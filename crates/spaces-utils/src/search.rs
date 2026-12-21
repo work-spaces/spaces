@@ -83,10 +83,7 @@ pub fn score_match(query_term: &str, target: &str) -> isize {
         return 2000;
     }
 
-    // Fall back to fuzzy match
-    sublime_fuzzy::best_match(query_term, target)
-        .map(|m| m.score())
-        .unwrap_or(0)
+    0
 }
 
 /// Returns true if any provided field matches the filter globs.
