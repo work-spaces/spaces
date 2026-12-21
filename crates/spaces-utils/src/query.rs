@@ -274,6 +274,10 @@ pub struct QueryContext {
     pub relative_invoked_path: Arc<str>,
     /// The dependency graph for all rules. Only populated when needed.
     pub graph: Option<Arc<graph::Graph>>,
+    /// Pre-ranked search hits produced by the evaluator's full-workspace index.
+    /// When `Some`, `QueryCommand::Search::execute` renders these hits directly
+    /// without rebuilding a second in-memory index over shortlisted rules.
+    pub search_hits: Option<Vec<crate::search_index::RuleSearchHit>>,
 }
 
 impl QueryCommand {
@@ -1685,44 +1689,48 @@ impl QueryCommand {
                     RuleDocument, RulePhase, RuleSearchIndex, RuleSearchOptions,
                 };
 
-                let mut docs = Vec::with_capacity(
-                    ctx.run_rules.len()
-                        + if *checkout {
-                            ctx.checkout_rules.len()
-                        } else {
-                            0
-                        },
-                );
                 let mut by_name: IndexMap<&str, &QueryRule> = IndexMap::new();
-
                 if *checkout {
                     for qr in &ctx.checkout_rules {
-                        docs.push(RuleDocument {
-                            name: qr.rule.name.to_string(),
-                            source: qr.source.clone(),
-                            help: qr.rule.help.as_deref().unwrap_or("").to_string(),
-                            phase: RulePhase::Checkout,
-                        });
                         by_name.insert(qr.rule.name.as_ref(), qr);
                     }
                 }
                 for qr in &ctx.run_rules {
-                    docs.push(RuleDocument {
-                        name: qr.rule.name.to_string(),
-                        source: qr.source.clone(),
-                        help: qr.rule.help.as_deref().unwrap_or("").to_string(),
-                        phase: RulePhase::Run,
-                    });
                     by_name.insert(qr.rule.name.as_ref(), qr);
                 }
 
-                let index = RuleSearchIndex::build_in_ram(&docs)?;
-                let terms: Vec<&str> = query.iter().map(Arc::as_ref).collect();
-                let hits = index.search(&RuleSearchOptions {
-                    query_terms: &terms,
-                    include_checkout: *checkout,
-                    limit: *limit,
-                })?;
+                let owned_hits;
+                let hits = if let Some(pre_ranked) = ctx.search_hits.as_deref() {
+                    pre_ranked
+                } else {
+                    let mut docs = Vec::with_capacity(by_name.len());
+                    if *checkout {
+                        for qr in &ctx.checkout_rules {
+                            docs.push(RuleDocument {
+                                name: qr.rule.name.to_string(),
+                                source: qr.source.clone(),
+                                help: qr.rule.help.as_deref().unwrap_or("").to_string(),
+                                phase: RulePhase::Checkout,
+                            });
+                        }
+                    }
+                    for qr in &ctx.run_rules {
+                        docs.push(RuleDocument {
+                            name: qr.rule.name.to_string(),
+                            source: qr.source.clone(),
+                            help: qr.rule.help.as_deref().unwrap_or("").to_string(),
+                            phase: RulePhase::Run,
+                        });
+                    }
+                    let index = RuleSearchIndex::build_in_ram(&docs)?;
+                    let terms: Vec<&str> = query.iter().map(Arc::as_ref).collect();
+                    owned_hits = index.search(&RuleSearchOptions {
+                        query_terms: &terms,
+                        include_checkout: *checkout,
+                        limit: *limit,
+                    })?;
+                    &owned_hits
+                };
 
                 if hits.is_empty() {
                     console.error("No Results", "No matching rules found")?;
@@ -1730,7 +1738,7 @@ impl QueryCommand {
                     console.emit_lines(console::components::h3(
                         "Search Results (least relevant to most relevant)",
                     ));
-                    for hit in &hits {
+                    for hit in hits {
                         let (rule_deps, rule_targets) = if *deps {
                             if let Some(qr) = by_name.get(hit.name.as_str()) {
                                 (qr.expanded_deps.as_ref(), Some(extract_targets(&qr.rule)))

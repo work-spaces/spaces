@@ -1424,56 +1424,56 @@ fn matches_simple_text_filter(entry: &QueryCoEntry, raw_filter: &str) -> Option<
 
 const MAX_CACHED_WORKFLOW_INDEXES: usize = 5;
 
+fn hash_list_len(hasher: &mut blake3::Hasher, len: usize) {
+    hasher.update(&(len as u64).to_le_bytes());
+}
+
+fn hash_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    match value {
+        Some(v) => {
+            hasher.update(&[1]);
+            hash_bytes(hasher, v.as_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
 fn compute_entries_digest(entries: &[QueryCoEntry]) -> String {
     let mut hasher = blake3::Hasher::new();
+    hash_list_len(&mut hasher, entries.len());
     for entry in entries {
-        hasher.update(entry.name.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(entry.kind.as_str().as_bytes());
-        hasher.update(&[0]);
-        if let Some(v) = &entry.workflow {
-            hasher.update(v.as_bytes());
-        }
-        hasher.update(&[0]);
+        hash_bytes(&mut hasher, entry.name.as_bytes());
+        hash_bytes(&mut hasher, entry.kind.as_str().as_bytes());
+        hash_opt_str(&mut hasher, entry.workflow.as_deref());
+        hash_list_len(&mut hasher, entry.script.len());
         for s in &entry.script {
-            hasher.update(s.as_bytes());
-            hasher.update(&[0]);
+            hash_bytes(&mut hasher, s.as_bytes());
         }
-        if let Some(v) = &entry.url {
-            hasher.update(v.as_bytes());
-        }
-        hasher.update(&[0]);
-        if let Some(v) = &entry.rev {
-            hasher.update(v.as_bytes());
-        }
-        hasher.update(&[0]);
-        if let Some(v) = &entry.rule_name {
-            hasher.update(v.as_bytes());
-        }
-        hasher.update(&[0]);
-        if let Some(v) = &entry.clone_mode {
-            hasher.update(v.as_bytes());
-        }
-        hasher.update(&[0]);
-        if let Some(v) = &entry.help {
-            hasher.update(v.as_bytes());
-        }
-        hasher.update(&[0]);
+        hash_opt_str(&mut hasher, entry.url.as_deref());
+        hash_opt_str(&mut hasher, entry.rev.as_deref());
+        hash_opt_str(&mut hasher, entry.rule_name.as_deref());
+        hash_opt_str(&mut hasher, entry.clone_mode.as_deref());
+        hash_opt_str(&mut hasher, entry.help.as_deref());
+        hash_list_len(&mut hasher, entry.env.len());
         for e in &entry.env {
-            hasher.update(e.as_bytes());
-            hasher.update(&[0]);
+            hash_bytes(&mut hasher, e.as_bytes());
         }
+        hash_list_len(&mut hasher, entry.store.len());
         for (k, v) in &entry.store {
-            hasher.update(k.as_bytes());
-            hasher.update(b"=");
-            hasher.update(v.as_bytes());
-            hasher.update(&[0]);
+            hash_bytes(&mut hasher, k.as_bytes());
+            hash_bytes(&mut hasher, v.as_bytes());
         }
+        hash_list_len(&mut hasher, entry.new_branch.len());
         for b in &entry.new_branch {
-            hasher.update(b.as_bytes());
-            hasher.update(&[0]);
+            hash_bytes(&mut hasher, b.as_bytes());
         }
-        hasher.update(&[1]);
     }
     hasher.finalize().to_hex().to_string()
 }
@@ -1634,9 +1634,10 @@ fn score_entry_for_keywords(entry: &QueryCoEntry, keywords: &[Arc<str>]) -> Opti
 mod tests {
     use super::{
         Checkout, CheckoutArgs, CheckoutRepo, CheckoutRepoArgs, CheckoutWorkflow, QueryCoEntryKind,
-        build_checkout_command_docstring, entry_matches_filter, has_sensitive_fields,
-        normalize_query_co_entries, normalize_query_co_entry, score_entry_for_keywords,
-        search_query_co_entries, search_query_co_entries_indexed_in_dir, select_entries_for_list,
+        build_checkout_command_docstring, compute_entries_digest, entry_matches_filter,
+        has_sensitive_fields, normalize_query_co_entries, normalize_query_co_entry,
+        score_entry_for_keywords, search_query_co_entries, search_query_co_entries_indexed_in_dir,
+        select_entries_for_list,
     };
     use crate::search;
     use std::collections::HashMap;
@@ -2358,5 +2359,65 @@ derive-from = "wf"
         .expect("search with script field");
         assert_eq!(hits.len(), 1);
         assert!(!cache_dir.exists());
+    }
+
+    #[test]
+    fn compute_entries_digest_respects_field_and_list_boundaries() {
+        let (name_a, checkout_a) = repo_with_fields(
+            "repo",
+            "https://example.com/repo",
+            "help",
+            &["FLAG=value"],
+            &[],
+            &[],
+            None,
+        );
+        let (name_b, checkout_b) = repo_with_fields(
+            "repo",
+            "https://example.com/repo",
+            "help",
+            &[],
+            &[("FLAG", toml::Value::String("value".into()))],
+            &[],
+            None,
+        );
+
+        let entry_a = normalize_query_co_entry(&name_a, &checkout_a);
+        let entry_b = normalize_query_co_entry(&name_b, &checkout_b);
+        assert_ne!(
+            compute_entries_digest(&[entry_a]),
+            compute_entries_digest(&[entry_b]),
+            "moving FLAG=value from env to store must produce distinct digests"
+        );
+
+        let wf_a = normalize_query_co_entry(
+            &arc("wf"),
+            &Checkout::Workflow(CheckoutWorkflow {
+                workflow: Some(arc("a")),
+                script: Some(vec![arc("b")]),
+                env: None,
+                store: None,
+                new_branch: None,
+                create_lock_file: None,
+                help: None,
+            }),
+        );
+        let wf_b = normalize_query_co_entry(
+            &arc("wf"),
+            &Checkout::Workflow(CheckoutWorkflow {
+                workflow: None,
+                script: Some(vec![arc("a"), arc("b")]),
+                env: None,
+                store: None,
+                new_branch: None,
+                create_lock_file: None,
+                help: None,
+            }),
+        );
+        assert_ne!(
+            compute_entries_digest(&[wf_a]),
+            compute_entries_digest(&[wf_b]),
+            "shifting items between optional workflow and script list must produce distinct digests"
+        );
     }
 }

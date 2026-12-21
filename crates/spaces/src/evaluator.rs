@@ -1613,6 +1613,7 @@ fn execute_tasks(
                         command_line_store: Vec::new(),
                         relative_invoked_path,
                         graph: None,
+                        search_hits: Some(hits),
                     });
                     return Ok(IsSaveBin::No);
                 }
@@ -2022,6 +2023,7 @@ fn build_query_context(
         command_line_store,
         relative_invoked_path,
         graph,
+        search_hits: None,
     })
 }
 

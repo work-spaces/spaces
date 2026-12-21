@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tantivy::collector::TopDocs;
 use tantivy::query::{
@@ -16,9 +17,14 @@ use tantivy::{Index, IndexReader, ReloadPolicy, TantivyDocument, Term};
 
 /// Bump whenever indexed fields, options, or analyzers change.
 /// Stale on-disk indexes with a different version are automatically rebuilt.
-pub const SEARCH_INDEX_SCHEMA_VERSION: u32 = 2;
+pub const SEARCH_INDEX_SCHEMA_VERSION: u32 = 3;
 pub const SPACES_CODE_ANALYZER: &str = "spaces_code";
 pub const META_FILE_NAME: &str = "spaces_meta.json";
+const ACTIVE_POINTER_FILE_NAME: &str = "spaces_active";
+const VERSIONS_DIR_NAME: &str = ".versions";
+const MAX_RETAINED_SUPERSEDED_VERSIONS: usize = 3;
+
+static UNIQUE_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const INDEX_WRITER_HEAP_BYTES: usize = 15_000_000;
 
@@ -165,7 +171,7 @@ pub fn classify_query_terms<'a>(terms: &'a [&'a str]) -> ClassifiedQuery<'a> {
 
 fn build_spaces_code_analyzer() -> anyhow::Result<TextAnalyzer> {
     let tokenizer =
-        RegexTokenizer::new(r"[a-zA-Z0-9]+").context("failed to build spaces_code tokenizer")?;
+        RegexTokenizer::new(r"[\p{L}\p{N}]+").context("failed to build spaces_code tokenizer")?;
     Ok(TextAnalyzer::builder(tokenizer).filter(LowerCaser).build())
 }
 
@@ -188,8 +194,8 @@ fn tokenize_alnum_lower(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            current.push(ch.to_ascii_lowercase());
+        if ch.is_alphanumeric() {
+            current.extend(ch.to_lowercase());
         } else if !current.is_empty() {
             tokens.push(std::mem::take(&mut current));
         }
@@ -218,13 +224,14 @@ fn build_term_query(
     term: &str,
     fields: &[(Field, f32)],
     exact_string_fields: &[(Field, f32)],
+    substring_string_fields: &[(Field, f32)],
     hashtag_field: Option<Field>,
 ) -> Option<Box<dyn Query>> {
     let tokens = tokenize_alnum_lower(term);
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
     for token in &tokens {
-        let len = token.len();
+        let len = token.chars().count();
         for &(field, boost) in fields {
             let term_obj = Term::from_field_text(field, token);
             clauses.push((
@@ -282,6 +289,18 @@ fn build_term_query(
         ));
     }
 
+    if !raw_lower.is_empty() {
+        let pattern = format!(".*{}.*", escape_regex_literal(&raw_lower));
+        for &(field, boost) in substring_string_fields {
+            if let Ok(regex_query) = RegexQuery::from_pattern(&pattern, field) {
+                clauses.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(Box::new(regex_query), boost)),
+                ));
+            }
+        }
+    }
+
     if let Some(hf) = hashtag_field {
         let tag_lower = term.strip_prefix('#').unwrap_or(term).to_lowercase();
         if !tag_lower.is_empty() {
@@ -318,74 +337,107 @@ fn write_meta(dir: &Path, meta: &SearchIndexMeta) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn unique_sibling_path(target_dir: &Path, prefix: &str) -> anyhow::Result<PathBuf> {
-    let parent = target_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = target_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("index");
+fn unique_suffix() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let pid = std::process::id();
-    Ok(parent.join(format!(".{prefix}-{name}-{pid}-{nanos}")))
+    let seq = UNIQUE_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{pid}-{nanos}-{seq}")
 }
 
-fn write_index_atomically<F>(target_dir: &Path, build_fn: F) -> anyhow::Result<()>
+fn resolve_active_index_dir(target_dir: &Path) -> PathBuf {
+    let pointer_path = target_dir.join(ACTIVE_POINTER_FILE_NAME);
+    if let Ok(content) = fs::read_to_string(&pointer_path) {
+        let version_name = content.trim();
+        if !version_name.is_empty()
+            && !version_name.contains('/')
+            && !version_name.contains('\\')
+            && version_name != "."
+            && version_name != ".."
+        {
+            return target_dir.join(VERSIONS_DIR_NAME).join(version_name);
+        }
+    }
+    target_dir.to_path_buf()
+}
+
+fn cleanup_superseded_versions(versions_dir: &Path, active_name: &str) {
+    let Ok(read_dir) = fs::read_dir(versions_dir) else {
+        return;
+    };
+    let mut others: Vec<(SystemTime, PathBuf)> = read_dir
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let name = file_name.to_str()?;
+            if name == active_name || name.starts_with('.') {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_dir() {
+                return None;
+            }
+            Some((meta.modified().unwrap_or(UNIX_EPOCH), entry.path()))
+        })
+        .collect();
+    if others.len() <= MAX_RETAINED_SUPERSEDED_VERSIONS {
+        return;
+    }
+    others.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, stale_path) in others.into_iter().skip(MAX_RETAINED_SUPERSEDED_VERSIONS) {
+        let _ = fs::remove_dir_all(stale_path);
+    }
+}
+
+fn write_index_atomically<F>(target_dir: &Path, build_fn: F) -> anyhow::Result<PathBuf>
 where
     F: FnOnce(&Path) -> anyhow::Result<()>,
 {
-    let parent = target_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create index parent dir {}", parent.display()))?;
+    let versions_dir = target_dir.join(VERSIONS_DIR_NAME);
+    fs::create_dir_all(&versions_dir).with_context(|| {
+        format!(
+            "failed to create index versions dir {}",
+            versions_dir.display()
+        )
+    })?;
 
-    let tmp_dir = unique_sibling_path(target_dir, "tmp")?;
-    fs::create_dir_all(&tmp_dir)
-        .with_context(|| format!("failed to create temp index dir {}", tmp_dir.display()))?;
+    let suffix = unique_suffix();
+    let version_name = format!("v-{suffix}");
+    let version_dir = versions_dir.join(&version_name);
+    fs::create_dir_all(&version_dir).with_context(|| {
+        format!(
+            "failed to create index version dir {}",
+            version_dir.display()
+        )
+    })?;
 
-    if let Err(err) = build_fn(&tmp_dir) {
-        let _ = fs::remove_dir_all(&tmp_dir);
+    if let Err(err) = build_fn(&version_dir) {
+        let _ = fs::remove_dir_all(&version_dir);
         return Err(err);
     }
 
-    let backup_dir = unique_sibling_path(target_dir, "old")?;
-    let had_existing = target_dir.exists();
-    if had_existing {
-        fs::rename(target_dir, &backup_dir).with_context(|| {
-            format!(
-                "failed to move existing index {} aside to {}",
-                target_dir.display(),
-                backup_dir.display()
-            )
-        })?;
+    let tmp_pointer = target_dir.join(format!(".tmp-active-{suffix}"));
+    let pointer_path = target_dir.join(ACTIVE_POINTER_FILE_NAME);
+    if let Err(err) = fs::write(&tmp_pointer, version_name.as_bytes()) {
+        let _ = fs::remove_dir_all(&version_dir);
+        return Err(err)
+            .with_context(|| format!("failed to write temp pointer {}", tmp_pointer.display()));
     }
-
-    if let Err(err) = fs::rename(&tmp_dir, target_dir) {
-        if had_existing {
-            let _ = fs::rename(&backup_dir, target_dir);
-        }
-        let _ = fs::remove_dir_all(&tmp_dir);
+    if let Err(err) = fs::rename(&tmp_pointer, &pointer_path) {
+        let _ = fs::remove_file(&tmp_pointer);
+        let _ = fs::remove_dir_all(&version_dir);
         return Err(err).with_context(|| {
             format!(
-                "failed to swap temp index {} into {}",
-                tmp_dir.display(),
-                target_dir.display()
+                "failed to publish active index pointer {}",
+                pointer_path.display()
             )
         });
     }
 
-    if had_existing {
-        let _ = fs::remove_dir_all(&backup_dir);
-    }
-
-    Ok(())
+    cleanup_superseded_versions(&versions_dir, &version_name);
+    Ok(version_dir)
 }
 
 /// Remove the oldest cached index subdirectories under `parent_dir`, keeping at most `keep`.
@@ -530,7 +582,7 @@ impl RuleSearchIndex {
     /// Build a `RuleSearchIndex` on disk atomically and reopen it.
     pub fn build_atomic(dir: &Path, rules: &[RuleDocument], digest: &str) -> anyhow::Result<Self> {
         let schema = Self::schema();
-        write_index_atomically(dir, |tmp_dir| {
+        let version_dir = write_index_atomically(dir, |tmp_dir| {
             let index = Index::create_in_dir(tmp_dir, schema.clone())
                 .with_context(|| format!("failed to create index in {}", tmp_dir.display()))?;
             Self::populate_index(&index, rules)?;
@@ -544,8 +596,12 @@ impl RuleSearchIndex {
             )?;
             Ok(())
         })?;
-        let index = Index::open_in_dir(dir)
-            .with_context(|| format!("failed to open RuleSearchIndex at {}", dir.display()))?;
+        let index = Index::open_in_dir(&version_dir).with_context(|| {
+            format!(
+                "failed to open RuleSearchIndex at {}",
+                version_dir.display()
+            )
+        })?;
         Self::from_index(index)
     }
 
@@ -553,13 +609,14 @@ impl RuleSearchIndex {
     /// `SEARCH_INDEX_SCHEMA_VERSION` and `expected_digest`. Returns `Ok(None)` if
     /// missing, stale, or corrupt so callers can rebuild lazily.
     pub fn open_if_fresh(dir: &Path, expected_digest: &str) -> anyhow::Result<Option<Self>> {
-        let Some(meta) = read_meta(dir) else {
+        let active_dir = resolve_active_index_dir(dir);
+        let Some(meta) = read_meta(&active_dir) else {
             return Ok(None);
         };
         if meta.schema_version != SEARCH_INDEX_SCHEMA_VERSION || meta.digest != expected_digest {
             return Ok(None);
         }
-        match Index::open_in_dir(dir).and_then(|idx| {
+        match Index::open_in_dir(&active_dir).and_then(|idx| {
             Self::from_index(idx).map_err(|e| tantivy::TantivyError::SystemError(e.to_string()))
         }) {
             Ok(idx) => Ok(Some(idx)),
@@ -612,7 +669,7 @@ impl RuleSearchIndex {
             let mut should_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
             for term in &classified.search_terms {
                 if let Some(q) =
-                    build_term_query(term, &term_fields, &[], Some(self.fields.hashtags))
+                    build_term_query(term, &term_fields, &[], &[], Some(self.fields.hashtags))
                 {
                     should_clauses.push((Occur::Should, q));
                 }
@@ -625,18 +682,36 @@ impl RuleSearchIndex {
 
         let query = BooleanQuery::new(must_clauses);
         let limit = options.limit;
-        // Over-fetch so `#internal` demotion can reorder candidates accurately.
         let fetch_limit = if limit == 0 {
             searcher.num_docs().max(1) as usize
         } else {
             (limit.saturating_mul(8)).max(64)
         };
 
-        let top_docs =
-            searcher.search(&query, &TopDocs::with_limit(fetch_limit).order_by_score())?;
+        // Apply `#internal` penalty during collection via the `is_internal` FAST field
+        // so high-scoring internal docs never crowd out public docs before top-K pruning.
+        let top_docs = if internal_requested {
+            searcher.search(&query, &TopDocs::with_limit(fetch_limit).order_by_score())?
+        } else {
+            searcher.search(
+                &query,
+                &TopDocs::with_limit(fetch_limit).tweak_score(move |segment_reader| {
+                    let fast = segment_reader.fast_fields().u64("is_internal").ok();
+                    move |doc, original_score| {
+                        let is_internal =
+                            fast.as_ref().and_then(|col| col.first(doc)).unwrap_or(0) != 0;
+                        if is_internal {
+                            original_score * INTERNAL_SCORE_FACTOR
+                        } else {
+                            original_score
+                        }
+                    }
+                }),
+            )?
+        };
 
         let mut hits = Vec::with_capacity(top_docs.len());
-        for (raw_score, doc_addr) in top_docs {
+        for (score, doc_addr) in top_docs {
             let doc: TantivyDocument = searcher.doc(doc_addr)?;
             let name = doc
                 .get_first(self.fields.name)
@@ -658,17 +733,6 @@ impl RuleSearchIndex {
                 .and_then(|v| v.as_str())
                 .map(RulePhase::from_str)
                 .unwrap_or(RulePhase::Run);
-            let is_internal = doc
-                .get_first(self.fields.is_internal)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                != 0;
-
-            let score = if is_internal && !internal_requested {
-                raw_score * INTERNAL_SCORE_FACTOR
-            } else {
-                raw_score
-            };
 
             hits.push(RuleSearchHit {
                 name,
@@ -854,7 +918,7 @@ impl WorkflowSearchIndex {
         digest: &str,
     ) -> anyhow::Result<Self> {
         let schema = Self::schema();
-        write_index_atomically(dir, |tmp_dir| {
+        let version_dir = write_index_atomically(dir, |tmp_dir| {
             let index = Index::create_in_dir(tmp_dir, schema.clone())
                 .with_context(|| format!("failed to create index in {}", tmp_dir.display()))?;
             Self::populate_index(&index, entries)?;
@@ -868,20 +932,25 @@ impl WorkflowSearchIndex {
             )?;
             Ok(())
         })?;
-        let index = Index::open_in_dir(dir)
-            .with_context(|| format!("failed to open WorkflowSearchIndex at {}", dir.display()))?;
+        let index = Index::open_in_dir(&version_dir).with_context(|| {
+            format!(
+                "failed to open WorkflowSearchIndex at {}",
+                version_dir.display()
+            )
+        })?;
         Self::from_index(index)
     }
 
     /// Open an existing `WorkflowSearchIndex` if `meta.json` matches version & digest.
     pub fn open_if_fresh(dir: &Path, expected_digest: &str) -> anyhow::Result<Option<Self>> {
-        let Some(meta) = read_meta(dir) else {
+        let active_dir = resolve_active_index_dir(dir);
+        let Some(meta) = read_meta(&active_dir) else {
             return Ok(None);
         };
         if meta.schema_version != SEARCH_INDEX_SCHEMA_VERSION || meta.digest != expected_digest {
             return Ok(None);
         }
-        match Index::open_in_dir(dir).and_then(|idx| {
+        match Index::open_in_dir(&active_dir).and_then(|idx| {
             Self::from_index(idx).map_err(|e| tantivy::TantivyError::SystemError(e.to_string()))
         }) {
             Ok(idx) => Ok(Some(idx)),
@@ -930,6 +999,8 @@ impl WorkflowSearchIndex {
             (self.fields.rev, WORKFLOW_TEXT_BOOST),
             (self.fields.clone_mode, WORKFLOW_CLONE_MODE_BOOST),
         ];
+        let substring_string_fields =
+            [(self.fields.rev, WORKFLOW_TEXT_BOOST * PREFIX_BOOST_FACTOR)];
 
         let active_terms: Vec<&str> = query_terms
             .iter()
@@ -951,6 +1022,7 @@ impl WorkflowSearchIndex {
                     term,
                     &text_fields,
                     &string_fields,
+                    &substring_string_fields,
                     Some(self.fields.hashtags),
                 ) {
                     should_clauses.push((Occur::Should, q));
@@ -962,17 +1034,33 @@ impl WorkflowSearchIndex {
             Box::new(BooleanQuery::new(should_clauses))
         };
 
-        // Over-fetch so `#internal` demotion can reorder candidates accurately.
         let fetch_limit = if limit == 0 {
             searcher.num_docs().max(1) as usize
         } else {
             (limit.saturating_mul(8)).max(64)
         };
-        let top_docs =
-            searcher.search(&*query, &TopDocs::with_limit(fetch_limit).order_by_score())?;
+        let top_docs = if internal_requested {
+            searcher.search(&*query, &TopDocs::with_limit(fetch_limit).order_by_score())?
+        } else {
+            searcher.search(
+                &*query,
+                &TopDocs::with_limit(fetch_limit).tweak_score(move |segment_reader| {
+                    let fast = segment_reader.fast_fields().u64("is_internal").ok();
+                    move |doc, original_score| {
+                        let is_internal =
+                            fast.as_ref().and_then(|col| col.first(doc)).unwrap_or(0) != 0;
+                        if is_internal {
+                            original_score * INTERNAL_SCORE_FACTOR
+                        } else {
+                            original_score
+                        }
+                    }
+                }),
+            )?
+        };
 
         let mut hits = Vec::with_capacity(top_docs.len());
-        for (raw_score, doc_addr) in top_docs {
+        for (score, doc_addr) in top_docs {
             let doc: TantivyDocument = searcher.doc(doc_addr)?;
             let name = doc
                 .get_first(self.fields.name)
@@ -984,16 +1072,6 @@ impl WorkflowSearchIndex {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let is_internal = doc
-                .get_first(self.fields.is_internal)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                != 0;
-            let score = if is_internal && !internal_requested {
-                raw_score * INTERNAL_SCORE_FACTOR
-            } else {
-                raw_score
-            };
             hits.push(WorkflowSearchHit { name, kind, score });
         }
 
@@ -1362,5 +1440,132 @@ mod tests {
         let internal_hits = idx.search(&["internal"], 10).unwrap();
         assert_eq!(internal_hits.len(), 1);
         assert_eq!(internal_hits[0].name, "deploy-internal");
+    }
+
+    #[test]
+    fn unicode_tokens_are_indexed_and_searchable() {
+        let rules = vec![
+            rule("//app:deploy", "部署服务到生产环境", RulePhase::Run),
+            rule("//app:cafe", "Déploiement café", RulePhase::Run),
+        ];
+        let idx = RuleSearchIndex::build_in_ram(&rules).unwrap();
+
+        let cjk_hits = idx
+            .search(&RuleSearchOptions {
+                query_terms: &["部署"],
+                include_checkout: false,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(cjk_hits.len(), 1);
+        assert_eq!(cjk_hits[0].name, "//app:deploy");
+
+        let accented_hits = idx
+            .search(&RuleSearchOptions {
+                query_terms: &["café"],
+                include_checkout: false,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(accented_hits.len(), 1);
+        assert_eq!(accented_hits[0].name, "//app:cafe");
+    }
+
+    #[test]
+    fn internal_demotion_applies_before_limit_for_rules_and_workflows() {
+        let mut rules = Vec::new();
+        for i in 0..80 {
+            rules.push(rule(
+                &format!("//internal:deploy-{i:03}"),
+                "Deploy service release #deploy #internal",
+                RulePhase::Run,
+            ));
+        }
+        rules.push(rule("//public:deploy", "Deploy service", RulePhase::Run));
+        let rule_idx = RuleSearchIndex::build_in_ram(&rules).unwrap();
+        let rule_hits = rule_idx
+            .search(&RuleSearchOptions {
+                query_terms: &["deploy"],
+                include_checkout: false,
+                limit: 1,
+            })
+            .unwrap();
+        assert_eq!(rule_hits.len(), 1);
+        assert_eq!(rule_hits[0].name, "//public:deploy");
+
+        let mut workflows = Vec::new();
+        for i in 0..80 {
+            workflows.push(WorkflowDocument {
+                name: format!("internal-deploy-{i:03}"),
+                kind: "Workflow".to_string(),
+                help: Some("Deploy service #deploy #internal".to_string()),
+                ..Default::default()
+            });
+        }
+        workflows.push(WorkflowDocument {
+            name: "public-deploy".to_string(),
+            kind: "Workflow".to_string(),
+            help: Some("Deploy service".to_string()),
+            ..Default::default()
+        });
+        let wf_idx = WorkflowSearchIndex::build_in_ram(&workflows).unwrap();
+        let wf_hits = wf_idx.search(&["deploy"], 1).unwrap();
+        assert_eq!(wf_hits.len(), 1);
+        assert_eq!(wf_hits[0].name, "public-deploy");
+    }
+
+    #[test]
+    fn workflow_search_matches_abbreviated_revision_substring() {
+        let full_sha = "abc1234deadbeef567890abcdef1234567890abc";
+        let entries = vec![WorkflowDocument {
+            name: "pinned-repo".to_string(),
+            kind: "Repo".to_string(),
+            rev: Some(full_sha.to_string()),
+            ..Default::default()
+        }];
+        let idx = WorkflowSearchIndex::build_in_ram(&entries).unwrap();
+
+        let prefix_hits = idx.search(&["abc1234"], 10).unwrap();
+        assert_eq!(prefix_hits.len(), 1);
+        assert_eq!(prefix_hits[0].name, "pinned-repo");
+
+        let mid_hits = idx.search(&["deadbeef"], 10).unwrap();
+        assert_eq!(mid_hits.len(), 1);
+        assert_eq!(mid_hits[0].name, "pinned-repo");
+    }
+
+    #[test]
+    fn concurrent_build_and_open_do_not_race() {
+        let tmp = TempDir::new().unwrap();
+        let idx_dir = tmp.path().join("shared_rules");
+        let rules = vec![rule("//app:build", "Build project", RulePhase::Run)];
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for i in 0..8 {
+                let dir = idx_dir.clone();
+                let rules_ref = &rules;
+                handles.push(scope.spawn(move || {
+                    let digest = "same-digest";
+                    if i % 2 == 0 {
+                        let built = RuleSearchIndex::build_atomic(&dir, rules_ref, digest)
+                            .expect("concurrent build_atomic should succeed");
+                        assert_eq!(built.doc_count(), 1);
+                    } else if let Some(opened) = RuleSearchIndex::open_if_fresh(&dir, digest)
+                        .expect("concurrent open_if_fresh should not error")
+                    {
+                        assert_eq!(opened.doc_count(), 1);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("thread should not panic");
+            }
+        });
+
+        let reopened = RuleSearchIndex::open_if_fresh(&idx_dir, "same-digest")
+            .unwrap()
+            .expect("index should be readable after concurrent builds");
+        assert_eq!(reopened.doc_count(), 1);
     }
 }
