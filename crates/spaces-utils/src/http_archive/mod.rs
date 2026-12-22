@@ -1498,8 +1498,16 @@ pub fn check_downloaded_archive(path_to_archive: &std::path::Path) -> anyhow::Re
     if let (Some(files), Some(file_path)) = (files, file_path) {
         for file in files.files {
             let full_path = path_to_archive.join(file_path.path()).join(file.as_ref());
-            if !full_path.exists() {
-                return Err(format_error!("File {full_path:?} does not exist"));
+            match std::fs::symlink_metadata(&full_path) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format_error!("File {full_path:?} does not exist"));
+                }
+                Err(err) => {
+                    return Err(format_error!(
+                        "Failed to read metadata for {full_path:?}: {err}"
+                    ));
+                }
             }
         }
     } else {
@@ -1750,6 +1758,25 @@ mod tests {
                 .contains("Expected 2 or 3 entries in archive"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_check_downloaded_archive_accepts_dangling_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry_dir = build_compressed_archive_layout(tmp.path(), "tar.xz");
+        let archive_name = format!("{}.tar.xz", "0".repeat(64));
+        let files_dir = entry_dir.join(format!("{archive_name}_files"));
+
+        std::os::unix::fs::symlink("does_not_exist", files_dir.join("dangling_link")).unwrap();
+        std::fs::write(
+            entry_dir.join(format!("{archive_name}_files.json")),
+            br#"{"files": ["tool", "dangling_link"]}"#,
+        )
+        .unwrap();
+
+        check_downloaded_archive(&entry_dir)
+            .expect("dangling symlinks listed in manifest should pass archive validation");
     }
 
     #[test]
