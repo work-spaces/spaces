@@ -97,6 +97,7 @@ impl Git {
             url: self.url.clone(),
             rev,
             version,
+            store_path: None,
         })
     }
 

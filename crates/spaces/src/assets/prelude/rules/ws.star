@@ -193,6 +193,34 @@ def workspace_get_path_to_member(url: str, rev: str | None = None, semver: str |
         member = _get_member_requirement(url, rev, semver),
     )
 
+def workspace_get_path_to_member_in_store(
+        url: str,
+        rev: str | None = None,
+        semver: str | None = None) -> str:
+    """
+    Gets the extracted Spaces store path for a member pulled from url.
+
+    Useful for archives checked out with `link = "None"` so rules can point
+    `PATH` or other environment variables directly at the extracted archive
+    in the store.
+
+    If the member is not found, or does not have a store path, the program
+    will exit with an error.
+
+    It is an error to specify `rev` and `semver`.
+
+    Args:
+        url: The url of the workspace member
+        rev: The revision of the workspace member (or None for any revision)
+        semver: The semantic version of the workspace member (or None for any version)
+
+    Returns:
+        The extracted store path for the workspace member.
+    """
+    return workspace.get_path_to_member_in_store(
+        member = _get_member_requirement(url, rev, semver),
+    )
+
 def workspace_get_path_to_member_or_none(
         url: str,
         rev: str | None = None,

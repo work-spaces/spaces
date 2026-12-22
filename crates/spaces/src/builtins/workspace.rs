@@ -298,6 +298,70 @@ pub fn globals(builder: &mut GlobalsBuilder) {
         })
     }
 
+    /// Returns the extracted Spaces store path for the workspace member matching the specified requirement.
+    ///
+    /// Useful for archives checked out with `link = "None"` so rules can point `PATH` or other
+    /// environment variables directly at the extracted archive in the store.
+    ///
+    /// If no matching member is found, or if the matched member does not have a store path
+    /// (for example, a git clone or a pre-upgrade workspace member), an error is raised.
+    ///
+    /// ```python
+    /// member_req = {
+    ///     "url": "https://github.com/Kitware/CMake/releases/download/v3.31.0/cmake-3.31.0-linux-x86_64.tar.gz",
+    ///     "required": {"SemVer": "^3.31.0"},  # optional: SemVer, Revision, or omit to match any version
+    /// }
+    /// store_path = workspace.get_path_to_member_in_store(member = member_req)
+    /// ```
+    ///
+    /// # Arguments
+    /// * `member`: The requirements for the member, containing `url` (`str`) and optional `required` (`dict` with `SemVer` or `Revision`).
+    ///
+    /// # Returns
+    /// * `str`: The extracted store path for the matching member.
+    fn get_path_to_member_in_store(
+        #[starlark(require = named)] member: starlark::values::Value,
+        eval: &mut Evaluator,
+    ) -> anyhow::Result<String> {
+        evaluation_profile::profile_builtin_call("workspace", "get_path_to_member_in_store", || {
+            let ctx = get_eval_context(eval)?;
+            let workspace_arc = ctx
+                .workspace
+                .clone()
+                .ok_or_else(|| format_error!("Internal Error: No active workspace found"))?;
+            let member_requirement_json = member.to_json_value()?;
+            let member_requirement: ws::MemberRequirement =
+                serde_json::from_value(member_requirement_json.clone())
+                    .context(format_context!("bad options for workspace member"))?;
+
+            let ws_lock = workspace_arc.read();
+            if let Some(store_path) = ws_lock
+                .settings
+                .json
+                .get_store_path_to_member(&member_requirement)
+            {
+                Ok(store_path.to_string())
+            } else if ws_lock
+                .settings
+                .json
+                .get_path_to_member(&member_requirement)
+                .is_some()
+            {
+                Err(format_error!(
+                    "`{}` matching {:?} does not have a store path (only store-backed members such as archives record one)",
+                    member_requirement.url,
+                    member_requirement.required
+                ))
+            } else {
+                Err(format_error!(
+                    "`{}` not found in workspace matching {:?}",
+                    member_requirement.url,
+                    member_requirement.required
+                ))
+            }
+        })
+    }
+
     /// Returns true if the workspace satisfies the specified member requirements.
     ///
     /// ```python
