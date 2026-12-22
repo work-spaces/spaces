@@ -54,6 +54,7 @@ spaces run //spaces:format
 ## Change execution guidance
 
 - Keep changes minimal and consistent with existing style.
+- For function parameters or state representing a yes/no choice, use an explicit `No`/`Yes` enum instead of `bool`. Keep `bool` for CLI parser flags where required, and convert those flags to the enum at the command boundary.
 - Prefer existing Spaces patterns in `spaces/spaces.star` and nearby crates/scripts.
 - If a rule fails, report the failing rule label and the key error lines.
 - In final summaries, list exactly which Spaces rules were executed.

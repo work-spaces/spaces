@@ -84,8 +84,8 @@ pub enum StoreCommand {
 pub enum CloneType {
     #[default]
     Reference, // --reference clone (Default/Blobless)
-    Worktree, // worktree (deprecated)
-    Shallow,  // shallow clone
+    Worktree,
+    Shallow, // shallow clone
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

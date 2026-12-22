@@ -17,7 +17,7 @@ use tantivy::{Index, IndexReader, ReloadPolicy, TantivyDocument, Term};
 
 /// Bump whenever indexed fields, options, or analyzers change.
 /// Stale on-disk indexes with a different version are automatically rebuilt.
-pub const SEARCH_INDEX_SCHEMA_VERSION: u32 = 3;
+pub const SEARCH_INDEX_SCHEMA_VERSION: u32 = 4;
 pub const SPACES_CODE_ANALYZER: &str = "spaces_code";
 pub const META_FILE_NAME: &str = "spaces_meta.json";
 const ACTIVE_POINTER_FILE_NAME: &str = "spaces_active";
@@ -105,6 +105,7 @@ pub struct WorkflowDocument {
     pub rev: Option<String>,
     pub rule_name: Option<String>,
     pub clone_mode: Option<String>,
+    pub no_dissociate: Option<bool>,
     pub help: Option<String>,
     pub env: Vec<String>,
     pub store: Vec<(String, String)>,
@@ -777,6 +778,7 @@ struct WorkflowFields {
     rev: Field,
     rule_name: Field,
     clone_mode: Field,
+    no_dissociate: Field,
     help: Field,
     hashtags: Field,
     is_internal: Field,
@@ -796,6 +798,7 @@ impl WorkflowFields {
             rev: schema.get_field("rev")?,
             rule_name: schema.get_field("rule_name")?,
             clone_mode: schema.get_field("clone_mode")?,
+            no_dissociate: schema.get_field("no_dissociate")?,
             help: schema.get_field("help")?,
             hashtags: schema.get_field("hashtags")?,
             is_internal: schema.get_field("is_internal")?,
@@ -822,6 +825,7 @@ impl WorkflowSearchIndex {
         builder.add_text_field("rev", STRING);
         builder.add_text_field("rule_name", spaces_code_text_options(false));
         builder.add_text_field("clone_mode", STRING);
+        builder.add_text_field("no_dissociate", spaces_code_text_options(false));
         builder.add_text_field("help", spaces_code_text_options(false));
         builder.add_text_field("hashtags", STRING);
         builder.add_u64_field("is_internal", FAST | STORED);
@@ -870,6 +874,12 @@ impl WorkflowSearchIndex {
             }
             if let Some(clone_mode) = &entry.clone_mode {
                 doc.add_text(fields.clone_mode, clone_mode.to_lowercase());
+            }
+            if let Some(no_dissociate) = entry.no_dissociate {
+                doc.add_text(
+                    fields.no_dissociate,
+                    format!("no-dissociate={no_dissociate}"),
+                );
             }
             let mut is_internal = false;
             if let Some(help) = &entry.help {
@@ -989,6 +999,7 @@ impl WorkflowSearchIndex {
             (self.fields.rule_name, WORKFLOW_TARGET_BOOST),
             (self.fields.url, WORKFLOW_URL_BOOST),
             (self.fields.help, WORKFLOW_TEXT_BOOST),
+            (self.fields.no_dissociate, WORKFLOW_TEXT_BOOST),
             (self.fields.script, WORKFLOW_TEXT_BOOST),
             (self.fields.env, WORKFLOW_TEXT_BOOST),
             (self.fields.store, WORKFLOW_TEXT_BOOST),
@@ -1372,6 +1383,7 @@ mod tests {
                 name: "spaces".to_string(),
                 kind: "Repo".to_string(),
                 url: Some("https://github.com/work-spaces/spaces".to_string()),
+                no_dissociate: Some(true),
                 help: Some("Spaces CLI tool".to_string()),
                 ..Default::default()
             },
@@ -1391,6 +1403,10 @@ mod tests {
         let hits = idx.search(&["release"], 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "release-pipeline");
+
+        let no_dissociate_hits = idx.search(&["no-dissociate"], 10).unwrap();
+        assert_eq!(no_dissociate_hits.len(), 1);
+        assert_eq!(no_dissociate_hits[0].name, "spaces");
 
         // Fuzzy typo on workflow help/name.
         let fuzzy_hits = idx.search(&["packges"], 10).unwrap();

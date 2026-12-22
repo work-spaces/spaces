@@ -8,6 +8,13 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use strum::Display;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoDissociate {
+    #[default]
+    No,
+    Yes,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IgnoreSubmodules {
     No,

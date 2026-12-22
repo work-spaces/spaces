@@ -236,7 +236,6 @@ impl Git {
         progress: &mut console::Progress,
         workspace: workspace::WorkspaceArc,
     ) -> anyhow::Result<()> {
-        logger::push_deprecation_warning(None, "Support for worktrees will be removed in v0.16");
         logger(progress.console.clone(), self.url.clone()).message("execute worktree clone");
 
         let (bare_repo, _lock_file) =
@@ -332,6 +331,17 @@ impl Git {
         Ok(())
     }
 
+    fn reference_clone_arguments(
+        bare_repo_path: Arc<str>,
+        no_dissociate: git::NoDissociate,
+    ) -> Vec<Arc<str>> {
+        let mut arguments = vec!["--reference".into(), bare_repo_path];
+        if no_dissociate == git::NoDissociate::No {
+            arguments.push("--dissociate".into());
+        }
+        arguments
+    }
+
     fn execute_default_clone(
         &self,
         progress: &mut console::Progress,
@@ -339,9 +349,14 @@ impl Git {
         filter: Option<String>,
         is_new_branch: IsNewBranch,
     ) -> anyhow::Result<()> {
+        let no_dissociate = singleton::get_no_dissociate();
+        let dissociation = match no_dissociate {
+            git::NoDissociate::No => "with --dissociate",
+            git::NoDissociate::Yes => "without --dissociate",
+        };
         logger(progress.console.clone(), self.url.clone()).message(
             format!(
-                "execute dissociated reference clone with filter {:?}",
+                "execute reference clone {dissociation} with filter {:?}",
                 filter.clone().unwrap_or("None".to_string())
             )
             .as_str(),
@@ -475,15 +490,12 @@ impl Git {
             );
         }
 
-        // Step 3: Clone from bare repo using --reference --dissociate
-        // This creates a new repo with:
-        // - Original URL as remote (not the local bare repo path)
-        // - Objects copied from bare repo (fast, no network needed)
-        // - No alternates file left behind — fully self-contained
-
+        // Step 3: Clone from the bare repo using a reference.
+        // By default --dissociate removes the alternates file, leaving a fully
+        // self-contained clone. --no-dissociate keeps the reference to the bare repo.
         logger(progress.console.clone(), self.url.clone()).debug(
             format!(
-                "Cloning {} from bare repo with --reference --dissociate",
+                "Cloning {} from bare repo using --reference ({dissociation})",
                 self.spaces_key
             )
             .as_str(),
@@ -515,11 +527,10 @@ impl Git {
             &workspace_directory,
         ));
 
-        clone_arguments.extend(vec![
-            "--reference".into(),
+        clone_arguments.extend(Self::reference_clone_arguments(
             bare_repo.full_path.clone(),
-            "--dissociate".into(),
-        ]);
+            no_dissociate,
+        ));
 
         // Add filter if specified (currently unused - Default and Blobless both use full clones)
         if let Some(ref filter_str) = filter {
@@ -930,10 +941,10 @@ impl Git {
         name: &str,
     ) -> anyhow::Result<()> {
         // The logic in Repo::uses_bare_repository() needs to stay in sync
-        // with the logic here. Default and Blobless use bare repository
-        // with reference clone (--reference --dissociate): objects are copied
-        // locally from the bare repo cache (fast, no network), and the alternates
-        // file is removed so the workspace clone is fully self-contained.
+        // with the logic here. Default and Blobless use a bare repository with
+        // a reference clone. By default, --dissociate copies objects locally
+        // from the bare repo cache and removes the alternates file. With
+        // --no-dissociate, the workspace clone retains its reference to the bare repo.
         // Note: Default and Blobless are now equivalent - both create full clones
         // without filters to avoid "unable to read sha1 file" errors.
         //
@@ -1285,6 +1296,21 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_clone_arguments_only_dissociate_by_default() {
+        let default_args =
+            Git::reference_clone_arguments("bare-repo".into(), git::NoDissociate::No);
+        assert_eq!(default_args[0].as_ref(), "--reference");
+        assert_eq!(default_args[1].as_ref(), "bare-repo");
+        assert_eq!(default_args[2].as_ref(), "--dissociate");
+
+        let no_dissociate_args =
+            Git::reference_clone_arguments("bare-repo".into(), git::NoDissociate::Yes);
+        assert_eq!(no_dissociate_args.len(), 2);
+        assert_eq!(no_dissociate_args[0].as_ref(), "--reference");
+        assert_eq!(no_dissociate_args[1].as_ref(), "bare-repo");
+    }
 
     fn run_git(directory: &std::path::Path, args: &[&str]) -> String {
         let output = std::process::Command::new("git")

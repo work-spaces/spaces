@@ -92,10 +92,7 @@ impl Feature {
                 r"Skip force-fetching tags on workspace repos when running spaces sync.
                 By default, tags are force-fetched to ensure local tags match remote tags."
             }
-            Feature::EnableWorktreeClone => {
-                r"Enable cloning repositories using git worktrees.
-                Worktrees are deprecated and should be phased out."
-            }
+            Feature::EnableWorktreeClone => r"Enable cloning repositories using git worktrees.",
             Feature::TracingInfo => {
                 r"Write info-level diagnostic to `spaces.trace.log` in the log folder."
             }
