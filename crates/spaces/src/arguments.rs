@@ -558,7 +558,7 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
                     lock,
                 },
             )
-            .context(format_context!("in Checkout"))?;
+            .context(format_context!("While checking out workflow"))?;
         }
         Commands::CheckoutRepo {
             name,
@@ -621,7 +621,7 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
                             lock,
                         },
                     )
-                    .context(format_context!("in CheckoutRepo"))
+                    .context(format_context!("while checking out repo"))
                 },
             )?;
         }

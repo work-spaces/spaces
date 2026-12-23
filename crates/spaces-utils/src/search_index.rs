@@ -17,7 +17,7 @@ use tantivy::{Index, IndexReader, ReloadPolicy, TantivyDocument, Term};
 
 /// Bump whenever indexed fields, options, or analyzers change.
 /// Stale on-disk indexes with a different version are automatically rebuilt.
-pub const SEARCH_INDEX_SCHEMA_VERSION: u32 = 3;
+pub const SEARCH_INDEX_SCHEMA_VERSION: u32 = 5;
 pub const SPACES_CODE_ANALYZER: &str = "spaces_code";
 pub const META_FILE_NAME: &str = "spaces_meta.json";
 const ACTIVE_POINTER_FILE_NAME: &str = "spaces_active";
