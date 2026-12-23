@@ -3,7 +3,7 @@ use anyhow::Context;
 use anyhow_source_location::{format_context, format_error};
 use std::collections::HashMap;
 use std::sync::Arc;
-use utils::git::NoDissociate;
+use utils::git::LocalClone;
 use utils::inspect;
 use utils::lock;
 use utils::query;
@@ -38,7 +38,7 @@ struct State {
     sync: SyncOptions,
     is_ci: bool,
     is_checkout: bool,
-    no_dissociate: NoDissociate,
+    local_clone: LocalClone,
     is_logging_disabled: bool,
     is_rescan: bool,
     is_lsp: bool,
@@ -79,7 +79,7 @@ fn get_state() -> &'static lock::StateLock<State> {
     STATE.set(lock::StateLock::new(State {
         is_ci: false,
         is_checkout: false,
-        no_dissociate: NoDissociate::No,
+        local_clone: LocalClone::No,
         is_logging_disabled: false,
         is_sync: false,
         sync: SyncOptions::default(),
@@ -388,14 +388,14 @@ pub fn set_is_checkout() {
     state.is_checkout = true;
 }
 
-pub fn get_no_dissociate() -> NoDissociate {
+pub fn get_local_clone() -> LocalClone {
     let state = get_state().read();
-    state.no_dissociate
+    state.local_clone
 }
 
-pub fn set_no_dissociate(no_dissociate: NoDissociate) {
+pub fn set_local_clone(local_clone: LocalClone) {
     let mut state = get_state().write();
-    state.no_dissociate = no_dissociate;
+    state.local_clone = local_clone;
 }
 
 pub fn set_query_command(command: query::QueryCommand) {

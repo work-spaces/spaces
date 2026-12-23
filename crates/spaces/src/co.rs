@@ -253,12 +253,12 @@ fn checkout_co_workflow(
     let is_ci: ci::IsCi = singleton::get_is_ci().into();
     let group_name = format!("Spaces Checkout Workflow {name}");
     ci::in_github_group(console.clone(), is_ci, group_name.as_str(), move || {
-        let no_dissociate = if co.no_dissociate {
-            git::NoDissociate::Yes
+        let local_clone = if co.local_clone {
+            git::LocalClone::Yes
         } else {
-            singleton::get_no_dissociate()
+            singleton::get_local_clone()
         };
-        singleton::set_no_dissociate(no_dissociate);
+        singleton::set_local_clone(local_clone);
         if let Some(toml_store) = co.store {
             singleton::set_args_store_from_toml(toml_store)
                 .context(format_context!("while setting toml store values"))?;
@@ -279,7 +279,7 @@ fn checkout_co_workflow(
                 create_lock_file: co.create_lock_file.unwrap_or_default(),
                 force_install_tools: false,
                 keep_workspace_on_failure,
-                no_dissociate,
+                local_clone,
                 lock,
             },
         )
@@ -312,12 +312,12 @@ fn checkout_co_repo(
     let is_ci: ci::IsCi = singleton::get_is_ci().into();
     let group_name = format!("Spaces Checkout Repo {}", co.url);
     ci::in_github_group(console.clone(), is_ci, group_name.as_str(), move || {
-        let no_dissociate = if co.no_dissociate {
-            git::NoDissociate::Yes
+        let local_clone = if co.local_clone {
+            git::LocalClone::Yes
         } else {
-            singleton::get_no_dissociate()
+            singleton::get_local_clone()
         };
-        singleton::set_no_dissociate(no_dissociate);
+        singleton::set_local_clone(local_clone);
         let store_for_docstring = co.store.as_ref().map(render_store_for_docstring);
         if let Some(toml_store) = co.store {
             singleton::set_args_store_from_toml(toml_store)
@@ -342,7 +342,7 @@ fn checkout_co_repo(
                 create_lock_file: co.create_lock_file.unwrap_or_default(),
                 force_install_tools: false,
                 keep_workspace_on_failure,
-                no_dissociate,
+                local_clone,
                 lock,
             },
         )

@@ -43,9 +43,9 @@ pub struct CoArgs {
     /// Do not delete the workspace directory if checkout fails.
     #[arg(long)]
     pub keep_workspace_on_failure: bool,
-    /// Keep reference-clone alternates instead of dissociating the clone.
+    /// Clone from the bare store repository using `git clone --local` and rewrite origin to the remote URL.
     #[arg(long)]
-    pub no_dissociate: bool,
+    pub local_clone: bool,
     /// Override the checkout-repo revision in co.spaces.toml
     #[arg(long)]
     pub rev: Option<Arc<str>>,
@@ -149,7 +149,7 @@ struct QueryCoEntry {
     rev: Option<Arc<str>>,
     rule_name: Option<Arc<str>>,
     clone_mode: Option<String>,
-    no_dissociate: Option<bool>,
+    local_clone: Option<bool>,
     help: Option<Arc<str>>,
     env: Vec<Arc<str>>,
     store: Vec<(String, String)>,
@@ -179,8 +179,8 @@ struct QueryCoRenderableEntry {
     rule_name: Option<Arc<str>>,
     #[serde(rename = "clone", skip_serializing_if = "Option::is_none")]
     clone_mode: Option<String>,
-    #[serde(rename = "no-dissociate", skip_serializing_if = "Option::is_none")]
-    no_dissociate: Option<bool>,
+    #[serde(rename = "local-clone", skip_serializing_if = "Option::is_none")]
+    local_clone: Option<bool>,
     #[serde(rename = "new-branch", skip_serializing_if = "Vec::is_empty")]
     new_branch: Vec<Arc<str>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -214,7 +214,7 @@ pub struct CheckoutArgs {
     pub create_lock_file: bool,
     pub force_install_tools: bool,
     pub keep_workspace_on_failure: bool,
-    pub no_dissociate: git::NoDissociate,
+    pub local_clone: git::LocalClone,
     pub lock: Vec<Arc<str>>,
 }
 
@@ -271,8 +271,8 @@ pub fn build_checkout_command_docstring(
         command_parts.push("  --create-lock-file".to_string());
     }
 
-    if checkout_args.no_dissociate == git::NoDissociate::Yes {
-        command_parts.push("  --no-dissociate".to_string());
+    if checkout_args.local_clone == git::LocalClone::Yes {
+        command_parts.push("  --local-clone".to_string());
     }
 
     if repo_args.locked_by_rev_timestamp {
@@ -296,8 +296,8 @@ pub struct CheckoutWorkflow {
     pub new_branch: Option<Vec<Arc<str>>>,
     #[serde(alias = "create-lock-file")]
     pub create_lock_file: Option<bool>,
-    #[serde(default, alias = "no-dissociate")]
-    pub no_dissociate: bool,
+    #[serde(default, alias = "local-clone")]
+    pub local_clone: bool,
     pub help: Option<Arc<str>>,
 }
 
@@ -317,8 +317,8 @@ pub struct CheckoutRepo {
     pub store: Option<HashMap<Arc<str>, toml::Value>>,
     #[serde(alias = "create-lock-file")]
     pub create_lock_file: Option<bool>,
-    #[serde(default, alias = "no-dissociate")]
-    pub no_dissociate: bool,
+    #[serde(default, alias = "local-clone")]
+    pub local_clone: bool,
     pub help: Option<Arc<str>>,
 }
 
@@ -340,8 +340,8 @@ pub struct CheckoutDerivedRepo {
     pub store: Option<HashMap<Arc<str>, toml::Value>>,
     #[serde(alias = "create-lock-file")]
     pub create_lock_file: Option<bool>,
-    #[serde(alias = "no-dissociate")]
-    pub no_dissociate: Option<bool>,
+    #[serde(alias = "local-clone")]
+    pub local_clone: Option<bool>,
     pub help: Option<Arc<str>>,
 }
 
@@ -357,7 +357,7 @@ impl CheckoutDerivedRepo {
             env: Self::merge_env(base.env, self.env),
             store: Self::merge_store(base.store, self.store),
             create_lock_file: self.create_lock_file.or(base.create_lock_file),
-            no_dissociate: self.no_dissociate.unwrap_or(base.no_dissociate),
+            local_clone: self.local_clone.unwrap_or(base.local_clone),
             help: self.help.or(base.help),
         }
     }
@@ -907,7 +907,7 @@ fn query_co_entry_to_renderable(entry: &QueryCoEntry) -> QueryCoRenderableEntry 
         rev: entry.rev.clone(),
         rule_name: entry.rule_name.clone(),
         clone_mode: entry.clone_mode.clone(),
-        no_dissociate: entry.no_dissociate,
+        local_clone: entry.local_clone,
         new_branch: entry.new_branch.clone(),
         env: entry.env.clone(),
         store,
@@ -1043,10 +1043,10 @@ fn emit_pretty_query_co_entry(
     if let Some(clone_mode) = entry.clone_mode.as_deref() {
         details = details.item("clone", make_highlighted_line(clone_mode, highlight_terms));
     }
-    if let Some(no_dissociate) = entry.no_dissociate {
+    if let Some(local_clone) = entry.local_clone {
         details = details.item(
-            "no-dissociate",
-            make_highlighted_line(&no_dissociate.to_string(), highlight_terms),
+            "local-clone",
+            make_highlighted_line(&local_clone.to_string(), highlight_terms),
         );
     }
     if let Some(workflow) = entry.workflow.as_deref() {
@@ -1120,13 +1120,13 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
             let store = normalize_store_entries(workflow.store.as_ref());
             let new_branch = workflow.new_branch.clone().unwrap_or_default();
             let script = workflow.script.clone().unwrap_or_default();
-            let no_dissociate = workflow.no_dissociate.then_some(true);
+            let local_clone = workflow.local_clone.then_some(true);
 
             let mut searchable_fields = Vec::new();
             push_searchable_field(&mut searchable_fields, name.as_ref());
             push_searchable_field(&mut searchable_fields, QueryCoEntryKind::Workflow.as_str());
             push_searchable_field(&mut searchable_fields, format!("name={name}"));
-            push_no_dissociate_search_fields(&mut searchable_fields, no_dissociate);
+            push_local_clone_search_fields(&mut searchable_fields, local_clone);
 
             if let Some(workflow_name) = workflow.workflow.as_deref() {
                 push_searchable_field(&mut searchable_fields, workflow_name);
@@ -1171,7 +1171,7 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
                 rev: None,
                 rule_name: None,
                 clone_mode: None,
-                no_dissociate,
+                local_clone,
                 help: workflow.help.clone(),
                 env,
                 store,
@@ -1183,13 +1183,13 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
             let env = repo.env.clone().unwrap_or_default();
             let store = normalize_store_entries(repo.store.as_ref());
             let new_branch = repo.new_branch.clone().unwrap_or_default();
-            let no_dissociate = repo.no_dissociate.then_some(true);
+            let local_clone = repo.local_clone.then_some(true);
 
             let mut searchable_fields = Vec::new();
             push_searchable_field(&mut searchable_fields, name.as_ref());
             push_searchable_field(&mut searchable_fields, QueryCoEntryKind::Repo.as_str());
             push_searchable_field(&mut searchable_fields, format!("name={name}"));
-            push_no_dissociate_search_fields(&mut searchable_fields, no_dissociate);
+            push_local_clone_search_fields(&mut searchable_fields, local_clone);
             push_searchable_field(&mut searchable_fields, repo.url.as_ref());
             push_searchable_field(&mut searchable_fields, format!("url={}", repo.url));
             push_searchable_field(&mut searchable_fields, repo.rev.as_ref());
@@ -1238,7 +1238,7 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
                 rev: Some(repo.rev.clone()),
                 rule_name: repo.rule_name.clone(),
                 clone_mode: repo.clone.map(|clone_mode| clone_mode.to_string()),
-                no_dissociate,
+                local_clone,
                 help: repo.help.clone(),
                 env,
                 store,
@@ -1255,7 +1255,7 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
             push_searchable_field(&mut searchable_fields, name.as_ref());
             push_searchable_field(&mut searchable_fields, QueryCoEntryKind::Repo.as_str());
             push_searchable_field(&mut searchable_fields, format!("name={name}"));
-            push_no_dissociate_search_fields(&mut searchable_fields, repo.no_dissociate);
+            push_local_clone_search_fields(&mut searchable_fields, repo.local_clone);
             push_searchable_field(
                 &mut searchable_fields,
                 format!("derive-from={}", repo.derive_from),
@@ -1313,7 +1313,7 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
                 rev: repo.rev.clone(),
                 rule_name: repo.rule_name.clone(),
                 clone_mode: repo.clone.map(|clone_mode| clone_mode.to_string()),
-                no_dissociate: repo.no_dissociate,
+                local_clone: repo.local_clone,
                 help: repo.help.clone(),
                 env,
                 store,
@@ -1324,11 +1324,11 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
     }
 }
 
-fn push_no_dissociate_search_fields(fields: &mut Vec<String>, no_dissociate: Option<bool>) {
-    if let Some(value) = no_dissociate {
-        push_searchable_field(fields, "no-dissociate");
+fn push_local_clone_search_fields(fields: &mut Vec<String>, local_clone: Option<bool>) {
+    if let Some(value) = local_clone {
+        push_searchable_field(fields, "local-clone");
         push_searchable_field(fields, value.to_string());
-        push_searchable_field(fields, format!("no-dissociate={value}"));
+        push_searchable_field(fields, format!("local-clone={value}"));
     }
 }
 
@@ -1504,7 +1504,7 @@ fn compute_entries_digest(entries: &[QueryCoEntry]) -> String {
         hash_opt_str(
             &mut hasher,
             entry
-                .no_dissociate
+                .local_clone
                 .map(|value| if value { "true" } else { "false" }),
         );
         hash_opt_str(&mut hasher, entry.help.as_deref());
@@ -1535,7 +1535,7 @@ fn query_co_entry_to_doc(entry: &QueryCoEntry) -> crate::search_index::WorkflowD
         rev: entry.rev.as_deref().map(str::to_string),
         rule_name: entry.rule_name.as_deref().map(str::to_string),
         clone_mode: entry.clone_mode.clone(),
-        no_dissociate: entry.no_dissociate,
+        local_clone: entry.local_clone,
         help: entry.help.as_deref().map(str::to_string),
         env: entry.env.iter().map(|s| s.to_string()).collect(),
         store: entry.store.clone(),
@@ -1723,7 +1723,7 @@ mod tests {
                 env: Some(env.iter().map(|entry| arc(entry)).collect()),
                 store: Some(store_map),
                 create_lock_file: None,
-                no_dissociate: false,
+                local_clone: false,
                 help: Some(arc(help)),
             }),
         )
@@ -1739,7 +1739,7 @@ mod tests {
 [alpha.Repo]
 url = "https://example.com/alpha"
 rev = "main"
-no-dissociate = true
+local-clone = true
 "#,
         )
         .expect("failed to write alpha manifest");
@@ -1749,7 +1749,7 @@ no-dissociate = true
             r#"
 [beta.Workflow]
 script = ["echo beta"]
-no-dissociate = true
+local-clone = true
 "#,
         )
         .expect("failed to write beta manifest");
@@ -1766,11 +1766,11 @@ no-dissociate = true
         assert_eq!(checkout_map.len(), 2);
         assert!(matches!(
             checkout_map.get("alpha"),
-            Some(Checkout::Repo(repo)) if repo.no_dissociate
+            Some(Checkout::Repo(repo)) if repo.local_clone
         ));
         assert!(matches!(
             checkout_map.get("beta"),
-            Some(Checkout::Workflow(workflow)) if workflow.no_dissociate
+            Some(Checkout::Workflow(workflow)) if workflow.local_clone
         ));
     }
 
@@ -1841,11 +1841,11 @@ rule-name = "spaces"
         assert_eq!(repo.url.as_ref(), "https://example.com/base");
         assert_eq!(repo.rev.as_ref(), "feature");
         assert_eq!(repo.rule_name.as_deref(), Some("spaces"));
-        assert!(!repo.no_dissociate);
+        assert!(!repo.local_clone);
     }
 
     #[test]
-    fn checkout_repo_derived_no_dissociate_can_override_inherited_true() {
+    fn checkout_repo_derived_local_clone_can_override_inherited_true() {
         let temp_dir = tempdir().expect("failed to create tempdir");
         let manifest_path = temp_dir.path().join("co.spaces.toml");
 
@@ -1855,14 +1855,14 @@ rule-name = "spaces"
 [base.Repo]
 url = "https://example.com/base"
 rev = "main"
-no-dissociate = true
+local-clone = true
 
 [inherited.RepoDerived]
 derive-from = "base"
 
 [disabled.RepoDerived]
 derive-from = "base"
-no-dissociate = false
+local-clone = false
 "#,
         )
         .expect("failed to write checkout manifest");
@@ -1872,11 +1872,11 @@ no-dissociate = false
 
         assert!(matches!(
             checkout_map.get("inherited"),
-            Some(Checkout::Repo(repo)) if repo.no_dissociate
+            Some(Checkout::Repo(repo)) if repo.local_clone
         ));
         assert!(matches!(
             checkout_map.get("disabled"),
-            Some(Checkout::Repo(repo)) if !repo.no_dissociate
+            Some(Checkout::Repo(repo)) if !repo.local_clone
         ));
     }
 
@@ -1892,7 +1892,7 @@ no-dissociate = false
 url = "https://example.com/base"
 rev = "main"
 rule-name = "spaces"
-no-dissociate = true
+local-clone = true
 new-branch = ["//spaces"]
 clone = "Blobless"
 env = ["BASE=yes"]
@@ -1929,7 +1929,7 @@ env = ["CHILD=yes"]
             Some([arc("//spaces")].as_slice())
         );
         assert_eq!(repo.create_lock_file, Some(true));
-        assert!(repo.no_dissociate);
+        assert!(repo.local_clone);
         assert_eq!(repo.help.as_deref(), Some("base help"));
         assert_eq!(
             repo.store
@@ -2187,7 +2187,7 @@ derive-from = "wf"
     }
 
     #[test]
-    fn query_co_surfaces_no_dissociate_in_search_and_output() {
+    fn query_co_surfaces_local_clone_in_search_and_output() {
         let (repo_name, mut repo_checkout) = repo_with_fields(
             "repo-entry",
             "https://example.com/repo",
@@ -2198,7 +2198,7 @@ derive-from = "wf"
             None,
         );
         if let Checkout::Repo(repo) = &mut repo_checkout {
-            repo.no_dissociate = true;
+            repo.local_clone = true;
         }
 
         let workflow_checkout = Checkout::Workflow(CheckoutWorkflow {
@@ -2208,7 +2208,7 @@ derive-from = "wf"
             store: None,
             new_branch: None,
             create_lock_file: None,
-            no_dissociate: true,
+            local_clone: true,
             help: None,
         });
         let derived_checkout = Checkout::RepoDerived(super::CheckoutDerivedRepo {
@@ -2222,7 +2222,7 @@ derive-from = "wf"
             env: None,
             store: None,
             create_lock_file: None,
-            no_dissociate: Some(false),
+            local_clone: Some(false),
             help: None,
         });
 
@@ -2234,16 +2234,13 @@ derive-from = "wf"
 
         for (name, checkout, expected_value) in entries {
             let entry = normalize_query_co_entry(&name, &checkout);
-            assert_eq!(entry.no_dissociate, Some(expected_value));
+            assert_eq!(entry.local_clone, Some(expected_value));
 
-            for keyword in [
-                "no-dissociate",
-                if expected_value { "true" } else { "false" },
-            ] {
+            for keyword in ["local-clone", if expected_value { "true" } else { "false" }] {
                 let terms = vec![arc(keyword)];
                 assert!(
                     score_entry_for_keywords(&entry, &terms).is_some(),
-                    "expected keyword '{keyword}' to match no-dissociate"
+                    "expected keyword '{keyword}' to match local-clone"
                 );
                 let globs = search::build_filter_globs(keyword);
                 assert!(entry_matches_filter(&entry, &globs, Some(keyword)));
@@ -2252,7 +2249,7 @@ derive-from = "wf"
             let rendered = super::query_co_entry_to_renderable(&entry);
             let rendered = serde_json::to_value(rendered).expect("serialize query-co entry");
             assert_eq!(
-                rendered.get("no-dissociate"),
+                rendered.get("local-clone"),
                 Some(&serde_json::Value::Bool(expected_value))
             );
         }
@@ -2364,7 +2361,7 @@ derive-from = "wf"
             store: None,
             new_branch: None,
             create_lock_file: None,
-            no_dissociate: false,
+            local_clone: false,
             help: Some(arc("workflow help")),
         });
 
@@ -2411,14 +2408,14 @@ derive-from = "wf"
                 create_lock_file: false,
                 force_install_tools: false,
                 keep_workspace_on_failure: false,
-                no_dissociate: crate::git::NoDissociate::Yes,
+                local_clone: crate::git::LocalClone::Yes,
                 lock: vec![],
             },
         );
 
         assert!(docstring.contains("--store=region=us"));
         assert!(docstring.contains("--store=enabled=true"));
-        assert!(docstring.contains("--no-dissociate"));
+        assert!(docstring.contains("--local-clone"));
     }
 
     #[test]
@@ -2442,7 +2439,7 @@ derive-from = "wf"
                 create_lock_file: false,
                 force_install_tools: false,
                 keep_workspace_on_failure: false,
-                no_dissociate: crate::git::NoDissociate::No,
+                local_clone: crate::git::LocalClone::No,
                 lock: vec![],
             },
         );
@@ -2515,7 +2512,7 @@ derive-from = "wf"
                 store: None,
                 new_branch: None,
                 create_lock_file: None,
-                no_dissociate: false,
+                local_clone: false,
                 help: Some(arc("workflow with script")),
             }),
         );
@@ -2535,12 +2532,12 @@ derive-from = "wf"
     }
 
     #[test]
-    fn query_co_indexed_search_finds_no_dissociate() {
+    fn query_co_indexed_search_finds_local_clone() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let cache_dir = temp_dir.path().join("workflow_cache");
         let console = console::Console::new_null();
         let (name, mut checkout) = repo_with_fields(
-            "no-dissociate-repo",
+            "local-clone-repo",
             "https://example.com/repo",
             "repo help",
             &[],
@@ -2549,21 +2546,21 @@ derive-from = "wf"
             None,
         );
         if let Checkout::Repo(repo) = &mut checkout {
-            repo.no_dissociate = true;
+            repo.local_clone = true;
         }
         let entry = normalize_query_co_entry(&name, &checkout);
 
         let hits = search_query_co_entries_indexed_in_dir(
             &console,
             std::slice::from_ref(&entry),
-            &[arc("no-dissociate")],
+            &[arc("local-clone")],
             10,
             &cache_dir,
         )
-        .expect("search for no-dissociate");
+        .expect("search for local-clone");
 
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].entry.name.as_ref(), "no-dissociate-repo");
+        assert_eq!(hits[0].entry.name.as_ref(), "local-clone-repo");
     }
 
     #[test]
@@ -2604,7 +2601,7 @@ derive-from = "wf"
                 store: None,
                 new_branch: None,
                 create_lock_file: None,
-                no_dissociate: false,
+                local_clone: false,
                 help: None,
             }),
         );
@@ -2617,7 +2614,7 @@ derive-from = "wf"
                 store: None,
                 new_branch: None,
                 create_lock_file: None,
-                no_dissociate: false,
+                local_clone: false,
                 help: None,
             }),
         );

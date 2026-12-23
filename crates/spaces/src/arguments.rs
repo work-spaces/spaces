@@ -527,7 +527,7 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
     match command {
         Commands::Checkout {
             name,
-            no_dissociate,
+            local_clone,
             env,
             store,
             new_branch,
@@ -539,13 +539,13 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
             keep_workspace_on_failure,
             lock,
         } => {
-            let no_dissociate = if no_dissociate {
-                git::NoDissociate::Yes
+            let local_clone = if local_clone {
+                git::LocalClone::Yes
             } else {
-                git::NoDissociate::No
+                git::LocalClone::No
             };
             singleton::set_is_checkout();
-            singleton::set_no_dissociate(no_dissociate);
+            singleton::set_local_clone(local_clone);
             co::checkout_workflow(
                 effective_console,
                 name,
@@ -562,7 +562,7 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
                     create_lock_file,
                     force_install_tools,
                     keep_workspace_on_failure,
-                    no_dissociate,
+                    local_clone,
                     lock,
                 },
             )
@@ -574,7 +574,7 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
             url,
             rev,
             clone,
-            no_dissociate,
+            local_clone,
             env,
             store,
             new_branch,
@@ -587,14 +587,14 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
             sparse_mode,
             sparse_list,
         } => {
-            let no_dissociate = if no_dissociate {
-                git::NoDissociate::Yes
+            let local_clone = if local_clone {
+                git::LocalClone::Yes
             } else {
-                git::NoDissociate::No
+                git::LocalClone::No
             };
             singleton::set_execution_phase(task::Phase::Checkout);
             singleton::set_is_checkout();
-            singleton::set_no_dissociate(no_dissociate);
+            singleton::set_local_clone(local_clone);
             if locked {
                 singleton::set_use_locks();
             }
@@ -633,7 +633,7 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
                             create_lock_file,
                             force_install_tools,
                             keep_workspace_on_failure,
-                            no_dissociate,
+                            local_clone,
                             lock,
                         },
                     )
@@ -642,13 +642,13 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
             )?;
         }
         Commands::Co { args } => {
-            let no_dissociate = if args.no_dissociate {
-                git::NoDissociate::Yes
+            let local_clone = if args.local_clone {
+                git::LocalClone::Yes
             } else {
-                git::NoDissociate::No
+                git::LocalClone::No
             };
             singleton::set_is_checkout();
-            singleton::set_no_dissociate(no_dissociate);
+            singleton::set_local_clone(local_clone);
             if args.locked {
                 singleton::set_use_locks();
             }
@@ -1231,9 +1231,9 @@ Executes the checkout rules in the specified scripts or workflow files."#)]
         /// The name of the workspace to create.
         #[arg(long)]
         name: Arc<str>,
-        /// Keep reference-clone alternates instead of dissociating the clone.
+        /// Clone from the bare store repository using `git clone --local` and rewrite origin to the remote URL.
         #[arg(long)]
-        no_dissociate: bool,
+        local_clone: bool,
         #[arg(
             long,
             help = r#"Environment variables to add to the checked out workspace.
@@ -1314,9 +1314,9 @@ This can be used if the repository defines all of its own dependencies."#)]
         /// The revision (branch/commit/tag) to checkout
         #[arg(long)]
         rev: Arc<str>,
-        /// Keep reference-clone alternates instead of dissociating the clone.
+        /// Clone from the bare store repository using `git clone --local` and rewrite origin to the remote URL.
         #[arg(long)]
-        no_dissociate: bool,
+        local_clone: bool,
         #[arg(
             long,
             help = r#"Use --new-branch=<rule> to have spaces create a new branch for the rule.
