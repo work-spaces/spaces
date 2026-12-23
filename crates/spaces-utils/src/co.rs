@@ -43,9 +43,6 @@ pub struct CoArgs {
     /// Do not delete the workspace directory if checkout fails.
     #[arg(long)]
     pub keep_workspace_on_failure: bool,
-    /// Clone from the bare store repository using `git clone --local` and rewrite origin to the remote URL.
-    #[arg(long)]
-    pub local_clone: bool,
     /// Override the checkout-repo revision in co.spaces.toml
     #[arg(long)]
     pub rev: Option<Arc<str>>,
@@ -149,7 +146,6 @@ struct QueryCoEntry {
     rev: Option<Arc<str>>,
     rule_name: Option<Arc<str>>,
     clone_mode: Option<String>,
-    local_clone: Option<bool>,
     help: Option<Arc<str>>,
     env: Vec<Arc<str>>,
     store: Vec<(String, String)>,
@@ -179,8 +175,6 @@ struct QueryCoRenderableEntry {
     rule_name: Option<Arc<str>>,
     #[serde(rename = "clone", skip_serializing_if = "Option::is_none")]
     clone_mode: Option<String>,
-    #[serde(rename = "local-clone", skip_serializing_if = "Option::is_none")]
-    local_clone: Option<bool>,
     #[serde(rename = "new-branch", skip_serializing_if = "Vec::is_empty")]
     new_branch: Vec<Arc<str>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -214,7 +208,6 @@ pub struct CheckoutArgs {
     pub create_lock_file: bool,
     pub force_install_tools: bool,
     pub keep_workspace_on_failure: bool,
-    pub local_clone: git::LocalClone,
     pub lock: Vec<Arc<str>>,
 }
 
@@ -271,10 +264,6 @@ pub fn build_checkout_command_docstring(
         command_parts.push("  --create-lock-file".to_string());
     }
 
-    if checkout_args.local_clone == git::LocalClone::Yes {
-        command_parts.push("  --local-clone".to_string());
-    }
-
     if repo_args.locked_by_rev_timestamp {
         command_parts.push("  --locked-by-rev-timestamp".to_string());
     }
@@ -296,8 +285,6 @@ pub struct CheckoutWorkflow {
     pub new_branch: Option<Vec<Arc<str>>>,
     #[serde(alias = "create-lock-file")]
     pub create_lock_file: Option<bool>,
-    #[serde(default, alias = "local-clone")]
-    pub local_clone: bool,
     pub help: Option<Arc<str>>,
 }
 
@@ -317,8 +304,6 @@ pub struct CheckoutRepo {
     pub store: Option<HashMap<Arc<str>, toml::Value>>,
     #[serde(alias = "create-lock-file")]
     pub create_lock_file: Option<bool>,
-    #[serde(default, alias = "local-clone")]
-    pub local_clone: bool,
     pub help: Option<Arc<str>>,
 }
 
@@ -340,8 +325,6 @@ pub struct CheckoutDerivedRepo {
     pub store: Option<HashMap<Arc<str>, toml::Value>>,
     #[serde(alias = "create-lock-file")]
     pub create_lock_file: Option<bool>,
-    #[serde(alias = "local-clone")]
-    pub local_clone: Option<bool>,
     pub help: Option<Arc<str>>,
 }
 
@@ -357,7 +340,6 @@ impl CheckoutDerivedRepo {
             env: Self::merge_env(base.env, self.env),
             store: Self::merge_store(base.store, self.store),
             create_lock_file: self.create_lock_file.or(base.create_lock_file),
-            local_clone: self.local_clone.unwrap_or(base.local_clone),
             help: self.help.or(base.help),
         }
     }
@@ -907,7 +889,6 @@ fn query_co_entry_to_renderable(entry: &QueryCoEntry) -> QueryCoRenderableEntry 
         rev: entry.rev.clone(),
         rule_name: entry.rule_name.clone(),
         clone_mode: entry.clone_mode.clone(),
-        local_clone: entry.local_clone,
         new_branch: entry.new_branch.clone(),
         env: entry.env.clone(),
         store,
@@ -1043,12 +1024,6 @@ fn emit_pretty_query_co_entry(
     if let Some(clone_mode) = entry.clone_mode.as_deref() {
         details = details.item("clone", make_highlighted_line(clone_mode, highlight_terms));
     }
-    if let Some(local_clone) = entry.local_clone {
-        details = details.item(
-            "local-clone",
-            make_highlighted_line(&local_clone.to_string(), highlight_terms),
-        );
-    }
     if let Some(workflow) = entry.workflow.as_deref() {
         details = details.item("workflow", make_highlighted_line(workflow, highlight_terms));
     }
@@ -1120,13 +1095,11 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
             let store = normalize_store_entries(workflow.store.as_ref());
             let new_branch = workflow.new_branch.clone().unwrap_or_default();
             let script = workflow.script.clone().unwrap_or_default();
-            let local_clone = workflow.local_clone.then_some(true);
 
             let mut searchable_fields = Vec::new();
             push_searchable_field(&mut searchable_fields, name.as_ref());
             push_searchable_field(&mut searchable_fields, QueryCoEntryKind::Workflow.as_str());
             push_searchable_field(&mut searchable_fields, format!("name={name}"));
-            push_local_clone_search_fields(&mut searchable_fields, local_clone);
 
             if let Some(workflow_name) = workflow.workflow.as_deref() {
                 push_searchable_field(&mut searchable_fields, workflow_name);
@@ -1171,7 +1144,6 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
                 rev: None,
                 rule_name: None,
                 clone_mode: None,
-                local_clone,
                 help: workflow.help.clone(),
                 env,
                 store,
@@ -1183,13 +1155,11 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
             let env = repo.env.clone().unwrap_or_default();
             let store = normalize_store_entries(repo.store.as_ref());
             let new_branch = repo.new_branch.clone().unwrap_or_default();
-            let local_clone = repo.local_clone.then_some(true);
 
             let mut searchable_fields = Vec::new();
             push_searchable_field(&mut searchable_fields, name.as_ref());
             push_searchable_field(&mut searchable_fields, QueryCoEntryKind::Repo.as_str());
             push_searchable_field(&mut searchable_fields, format!("name={name}"));
-            push_local_clone_search_fields(&mut searchable_fields, local_clone);
             push_searchable_field(&mut searchable_fields, repo.url.as_ref());
             push_searchable_field(&mut searchable_fields, format!("url={}", repo.url));
             push_searchable_field(&mut searchable_fields, repo.rev.as_ref());
@@ -1238,7 +1208,6 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
                 rev: Some(repo.rev.clone()),
                 rule_name: repo.rule_name.clone(),
                 clone_mode: repo.clone.map(|clone_mode| clone_mode.to_string()),
-                local_clone,
                 help: repo.help.clone(),
                 env,
                 store,
@@ -1255,7 +1224,6 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
             push_searchable_field(&mut searchable_fields, name.as_ref());
             push_searchable_field(&mut searchable_fields, QueryCoEntryKind::Repo.as_str());
             push_searchable_field(&mut searchable_fields, format!("name={name}"));
-            push_local_clone_search_fields(&mut searchable_fields, repo.local_clone);
             push_searchable_field(
                 &mut searchable_fields,
                 format!("derive-from={}", repo.derive_from),
@@ -1313,7 +1281,6 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
                 rev: repo.rev.clone(),
                 rule_name: repo.rule_name.clone(),
                 clone_mode: repo.clone.map(|clone_mode| clone_mode.to_string()),
-                local_clone: repo.local_clone,
                 help: repo.help.clone(),
                 env,
                 store,
@@ -1321,14 +1288,6 @@ fn normalize_query_co_entry(name: &Arc<str>, checkout: &Checkout) -> QueryCoEntr
                 searchable_fields,
             }
         }
-    }
-}
-
-fn push_local_clone_search_fields(fields: &mut Vec<String>, local_clone: Option<bool>) {
-    if let Some(value) = local_clone {
-        push_searchable_field(fields, "local-clone");
-        push_searchable_field(fields, value.to_string());
-        push_searchable_field(fields, format!("local-clone={value}"));
     }
 }
 
@@ -1501,12 +1460,6 @@ fn compute_entries_digest(entries: &[QueryCoEntry]) -> String {
         hash_opt_str(&mut hasher, entry.rev.as_deref());
         hash_opt_str(&mut hasher, entry.rule_name.as_deref());
         hash_opt_str(&mut hasher, entry.clone_mode.as_deref());
-        hash_opt_str(
-            &mut hasher,
-            entry
-                .local_clone
-                .map(|value| if value { "true" } else { "false" }),
-        );
         hash_opt_str(&mut hasher, entry.help.as_deref());
         hash_list_len(&mut hasher, entry.env.len());
         for e in &entry.env {
@@ -1535,7 +1488,6 @@ fn query_co_entry_to_doc(entry: &QueryCoEntry) -> crate::search_index::WorkflowD
         rev: entry.rev.as_deref().map(str::to_string),
         rule_name: entry.rule_name.as_deref().map(str::to_string),
         clone_mode: entry.clone_mode.clone(),
-        local_clone: entry.local_clone,
         help: entry.help.as_deref().map(str::to_string),
         env: entry.env.iter().map(|s| s.to_string()).collect(),
         store: entry.store.clone(),
@@ -1723,7 +1675,6 @@ mod tests {
                 env: Some(env.iter().map(|entry| arc(entry)).collect()),
                 store: Some(store_map),
                 create_lock_file: None,
-                local_clone: false,
                 help: Some(arc(help)),
             }),
         )
@@ -1739,7 +1690,6 @@ mod tests {
 [alpha.Repo]
 url = "https://example.com/alpha"
 rev = "main"
-local-clone = true
 "#,
         )
         .expect("failed to write alpha manifest");
@@ -1749,7 +1699,6 @@ local-clone = true
             r#"
 [beta.Workflow]
 script = ["echo beta"]
-local-clone = true
 "#,
         )
         .expect("failed to write beta manifest");
@@ -1764,14 +1713,8 @@ local-clone = true
             Checkout::load_checkout_directory(temp_dir.path()).expect("failed to load manifests");
 
         assert_eq!(checkout_map.len(), 2);
-        assert!(matches!(
-            checkout_map.get("alpha"),
-            Some(Checkout::Repo(repo)) if repo.local_clone
-        ));
-        assert!(matches!(
-            checkout_map.get("beta"),
-            Some(Checkout::Workflow(workflow)) if workflow.local_clone
-        ));
+        assert!(checkout_map.contains_key("alpha"));
+        assert!(checkout_map.contains_key("beta"));
     }
 
     #[test]
@@ -1841,43 +1784,6 @@ rule-name = "spaces"
         assert_eq!(repo.url.as_ref(), "https://example.com/base");
         assert_eq!(repo.rev.as_ref(), "feature");
         assert_eq!(repo.rule_name.as_deref(), Some("spaces"));
-        assert!(!repo.local_clone);
-    }
-
-    #[test]
-    fn checkout_repo_derived_local_clone_can_override_inherited_true() {
-        let temp_dir = tempdir().expect("failed to create tempdir");
-        let manifest_path = temp_dir.path().join("co.spaces.toml");
-
-        fs::write(
-            &manifest_path,
-            r#"
-[base.Repo]
-url = "https://example.com/base"
-rev = "main"
-local-clone = true
-
-[inherited.RepoDerived]
-derive-from = "base"
-
-[disabled.RepoDerived]
-derive-from = "base"
-local-clone = false
-"#,
-        )
-        .expect("failed to write checkout manifest");
-
-        let checkout_map =
-            Checkout::load_checkout_file(&manifest_path).expect("failed to load checkout repos");
-
-        assert!(matches!(
-            checkout_map.get("inherited"),
-            Some(Checkout::Repo(repo)) if repo.local_clone
-        ));
-        assert!(matches!(
-            checkout_map.get("disabled"),
-            Some(Checkout::Repo(repo)) if !repo.local_clone
-        ));
     }
 
     #[test]
@@ -1892,7 +1798,6 @@ local-clone = false
 url = "https://example.com/base"
 rev = "main"
 rule-name = "spaces"
-local-clone = true
 new-branch = ["//spaces"]
 clone = "Blobless"
 env = ["BASE=yes"]
@@ -1929,7 +1834,6 @@ env = ["CHILD=yes"]
             Some([arc("//spaces")].as_slice())
         );
         assert_eq!(repo.create_lock_file, Some(true));
-        assert!(repo.local_clone);
         assert_eq!(repo.help.as_deref(), Some("base help"));
         assert_eq!(
             repo.store
@@ -2187,75 +2091,6 @@ derive-from = "wf"
     }
 
     #[test]
-    fn query_co_surfaces_local_clone_in_search_and_output() {
-        let (repo_name, mut repo_checkout) = repo_with_fields(
-            "repo-entry",
-            "https://example.com/repo",
-            "repo help",
-            &[],
-            &[],
-            &[],
-            None,
-        );
-        if let Checkout::Repo(repo) = &mut repo_checkout {
-            repo.local_clone = true;
-        }
-
-        let workflow_checkout = Checkout::Workflow(CheckoutWorkflow {
-            workflow: None,
-            script: None,
-            env: None,
-            store: None,
-            new_branch: None,
-            create_lock_file: None,
-            local_clone: true,
-            help: None,
-        });
-        let derived_checkout = Checkout::RepoDerived(super::CheckoutDerivedRepo {
-            derive_from: arc("repo-entry"),
-            url: None,
-            rule_name: None,
-            rev: None,
-            new_branch: None,
-            clone: None,
-            sparse_checkout: None,
-            env: None,
-            store: None,
-            create_lock_file: None,
-            local_clone: Some(false),
-            help: None,
-        });
-
-        let entries = [
-            (repo_name, repo_checkout, true),
-            (arc("workflow-entry"), workflow_checkout, true),
-            (arc("derived-entry"), derived_checkout, false),
-        ];
-
-        for (name, checkout, expected_value) in entries {
-            let entry = normalize_query_co_entry(&name, &checkout);
-            assert_eq!(entry.local_clone, Some(expected_value));
-
-            for keyword in ["local-clone", if expected_value { "true" } else { "false" }] {
-                let terms = vec![arc(keyword)];
-                assert!(
-                    score_entry_for_keywords(&entry, &terms).is_some(),
-                    "expected keyword '{keyword}' to match local-clone"
-                );
-                let globs = search::build_filter_globs(keyword);
-                assert!(entry_matches_filter(&entry, &globs, Some(keyword)));
-            }
-
-            let rendered = super::query_co_entry_to_renderable(&entry);
-            let rendered = serde_json::to_value(rendered).expect("serialize query-co entry");
-            assert_eq!(
-                rendered.get("local-clone"),
-                Some(&serde_json::Value::Bool(expected_value))
-            );
-        }
-    }
-
-    #[test]
     fn query_co_filter_matches_included_terms_only() {
         let (active_name, active_checkout) = repo_with_fields(
             "active",
@@ -2361,7 +2196,6 @@ derive-from = "wf"
             store: None,
             new_branch: None,
             create_lock_file: None,
-            local_clone: false,
             help: Some(arc("workflow help")),
         });
 
@@ -2408,14 +2242,12 @@ derive-from = "wf"
                 create_lock_file: false,
                 force_install_tools: false,
                 keep_workspace_on_failure: false,
-                local_clone: crate::git::LocalClone::Yes,
                 lock: vec![],
             },
         );
 
         assert!(docstring.contains("--store=region=us"));
         assert!(docstring.contains("--store=enabled=true"));
-        assert!(docstring.contains("--local-clone"));
     }
 
     #[test]
@@ -2439,7 +2271,6 @@ derive-from = "wf"
                 create_lock_file: false,
                 force_install_tools: false,
                 keep_workspace_on_failure: false,
-                local_clone: crate::git::LocalClone::No,
                 lock: vec![],
             },
         );
@@ -2512,7 +2343,6 @@ derive-from = "wf"
                 store: None,
                 new_branch: None,
                 create_lock_file: None,
-                local_clone: false,
                 help: Some(arc("workflow with script")),
             }),
         );
@@ -2529,38 +2359,6 @@ derive-from = "wf"
         .expect("search with script field");
         assert_eq!(hits.len(), 1);
         assert!(!cache_dir.exists());
-    }
-
-    #[test]
-    fn query_co_indexed_search_finds_local_clone() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let cache_dir = temp_dir.path().join("workflow_cache");
-        let console = console::Console::new_null();
-        let (name, mut checkout) = repo_with_fields(
-            "local-clone-repo",
-            "https://example.com/repo",
-            "repo help",
-            &[],
-            &[],
-            &[],
-            None,
-        );
-        if let Checkout::Repo(repo) = &mut checkout {
-            repo.local_clone = true;
-        }
-        let entry = normalize_query_co_entry(&name, &checkout);
-
-        let hits = search_query_co_entries_indexed_in_dir(
-            &console,
-            std::slice::from_ref(&entry),
-            &[arc("local-clone")],
-            10,
-            &cache_dir,
-        )
-        .expect("search for local-clone");
-
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].entry.name.as_ref(), "local-clone-repo");
     }
 
     #[test]
@@ -2601,7 +2399,6 @@ derive-from = "wf"
                 store: None,
                 new_branch: None,
                 create_lock_file: None,
-                local_clone: false,
                 help: None,
             }),
         );
@@ -2614,7 +2411,6 @@ derive-from = "wf"
                 store: None,
                 new_branch: None,
                 create_lock_file: None,
-                local_clone: false,
                 help: None,
             }),
         );

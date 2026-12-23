@@ -526,7 +526,15 @@ impl Git {
         filter: Option<String>,
         is_new_branch: IsNewBranch,
     ) -> anyhow::Result<()> {
-        let local_clone = singleton::get_local_clone();
+        let local_clone = if workspace
+            .read()
+            .features
+            .is_enabled(features::Feature::GitLocalClone)
+        {
+            git::LocalClone::Yes
+        } else {
+            git::LocalClone::No
+        };
         let clone_strategy = match local_clone {
             git::LocalClone::No => "--reference --dissociate",
             git::LocalClone::Yes => "--local",
@@ -673,8 +681,8 @@ impl Git {
 
         // Step 3: Clone from the bare repo.
         // By default, clone from origin using `--reference <bare_repo> --dissociate`,
-        // leaving a fully self-contained clone. With `--local-clone`, clone directly
-        // from the bare repo using `--local` and rewrite `origin` back to `self.url`.
+        // leaving a fully self-contained clone. With the `git-local-clone` feature enabled,
+        // clone directly from the bare repo using `--local` and rewrite `origin` back to `self.url`.
         logger(progress.console.clone(), self.url.clone()).debug(
             format!(
                 "Cloning {} from bare repo using {clone_strategy}",
@@ -1141,10 +1149,10 @@ impl Git {
         // The logic in Repo::uses_bare_repository() needs to stay in sync
         // with the logic here. Default and Blobless use a bare repository cache.
         // By default, `--reference <bare_repo> --dissociate` copies objects locally
-        // from the bare repo cache and removes the alternates file. With
-        // `--local-clone`, spaces fetches the target ref into the bare repo,
-        // clones directly with `git clone --local <bare_repo>`, and rewrites
-        // `origin` back to the remote URL.
+        // from the bare repo cache and removes the alternates file. With the
+        // `git-local-clone` feature enabled, spaces fetches the target ref into the
+        // bare repo, clones directly with `git clone --local <bare_repo>`, and
+        // rewrites `origin` back to the remote URL.
         // Note: Default and Blobless are now equivalent - both create full clones
         // without filters to avoid "unable to read sha1 file" errors.
         //
