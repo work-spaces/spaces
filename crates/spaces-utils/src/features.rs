@@ -36,6 +36,7 @@ pub enum Feature {
     AllowInternalLoad,
     SkipForceFetchTags,
     EnableWorktreeClone,
+    GitLocalClone,
     TracingInfo,
     TracingDebug,
     TracingTrace,
@@ -93,6 +94,10 @@ impl Feature {
                 By default, tags are force-fetched to ensure local tags match remote tags."
             }
             Feature::EnableWorktreeClone => r"Enable cloning repositories using git worktrees.",
+            Feature::GitLocalClone => {
+                r"Clone from the bare store repository using `git clone --local` and rewrite origin to the remote URL.
+                When disabled, clone using `--reference <bare_repo> --dissociate`."
+            }
             Feature::TracingInfo => {
                 r"Write info-level diagnostic to `spaces.trace.log` in the log folder."
             }
@@ -449,6 +454,14 @@ mod tests {
         assert_eq!(
             Feature::SkipCargoBinstallTool.into_kebab_case().as_ref(),
             "skip-cargo-binstall-tool"
+        );
+        assert_eq!(
+            Feature::GitLocalClone.env_var_name(),
+            "SPACES_ENV_GIT_LOCAL_CLONE"
+        );
+        assert_eq!(
+            Feature::GitLocalClone.into_kebab_case().as_ref(),
+            "git-local-clone"
         );
     }
 

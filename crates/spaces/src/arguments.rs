@@ -527,7 +527,6 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
     match command {
         Commands::Checkout {
             name,
-            local_clone,
             env,
             store,
             new_branch,
@@ -539,13 +538,7 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
             keep_workspace_on_failure,
             lock,
         } => {
-            let local_clone = if local_clone {
-                git::LocalClone::Yes
-            } else {
-                git::LocalClone::No
-            };
             singleton::set_is_checkout();
-            singleton::set_local_clone(local_clone);
             co::checkout_workflow(
                 effective_console,
                 name,
@@ -562,11 +555,10 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
                     create_lock_file,
                     force_install_tools,
                     keep_workspace_on_failure,
-                    local_clone,
                     lock,
                 },
             )
-            .context(format_context!("While checking out workflow"))?;
+            .context(format_context!("in Checkout"))?;
         }
         Commands::CheckoutRepo {
             name,
@@ -574,7 +566,6 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
             url,
             rev,
             clone,
-            local_clone,
             env,
             store,
             new_branch,
@@ -587,14 +578,8 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
             sparse_mode,
             sparse_list,
         } => {
-            let local_clone = if local_clone {
-                git::LocalClone::Yes
-            } else {
-                git::LocalClone::No
-            };
             singleton::set_execution_phase(task::Phase::Checkout);
             singleton::set_is_checkout();
-            singleton::set_local_clone(local_clone);
             if locked {
                 singleton::set_use_locks();
             }
@@ -633,22 +618,15 @@ fn execute_command(command: Commands, effective_console: console::Console) -> an
                             create_lock_file,
                             force_install_tools,
                             keep_workspace_on_failure,
-                            local_clone,
                             lock,
                         },
                     )
-                    .context(format_context!("while checking out repo"))
+                    .context(format_context!("in CheckoutRepo"))
                 },
             )?;
         }
         Commands::Co { args } => {
-            let local_clone = if args.local_clone {
-                git::LocalClone::Yes
-            } else {
-                git::LocalClone::No
-            };
             singleton::set_is_checkout();
-            singleton::set_local_clone(local_clone);
             if args.locked {
                 singleton::set_use_locks();
             }
@@ -1231,9 +1209,6 @@ Executes the checkout rules in the specified scripts or workflow files."#)]
         /// The name of the workspace to create.
         #[arg(long)]
         name: Arc<str>,
-        /// Clone from the bare store repository using `git clone --local` and rewrite origin to the remote URL.
-        #[arg(long)]
-        local_clone: bool,
         #[arg(
             long,
             help = r#"Environment variables to add to the checked out workspace.
@@ -1314,9 +1289,6 @@ This can be used if the repository defines all of its own dependencies."#)]
         /// The revision (branch/commit/tag) to checkout
         #[arg(long)]
         rev: Arc<str>,
-        /// Clone from the bare store repository using `git clone --local` and rewrite origin to the remote URL.
-        #[arg(long)]
-        local_clone: bool,
         #[arg(
             long,
             help = r#"Use --new-branch=<rule> to have spaces create a new branch for the rule.
