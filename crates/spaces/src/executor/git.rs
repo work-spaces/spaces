@@ -236,7 +236,6 @@ impl Git {
         progress: &mut console::Progress,
         workspace: workspace::WorkspaceArc,
     ) -> anyhow::Result<()> {
-        logger::push_deprecation_warning(None, "Support for worktrees will be removed in v0.16");
         logger(progress.console.clone(), self.url.clone()).message("execute worktree clone");
 
         let (bare_repo, _lock_file) =
@@ -332,6 +331,194 @@ impl Git {
         Ok(())
     }
 
+    fn clone_arguments_and_source(
+        url: Arc<str>,
+        bare_repo_path: Arc<str>,
+        local_clone: git::LocalClone,
+    ) -> (Vec<Arc<str>>, Arc<str>) {
+        match local_clone {
+            git::LocalClone::No => (
+                vec!["--reference".into(), bare_repo_path, "--dissociate".into()],
+                url,
+            ),
+            git::LocalClone::Yes => (
+                // Defer checkout until after `origin` is rewritten so LFS smudge
+                // uses the real remote instead of the bare cache.
+                vec!["--local".into(), "--no-checkout".into()],
+                bare_repo_path,
+            ),
+        }
+    }
+
+    fn fetch_ref_in_bare_repo(
+        &self,
+        progress: &mut console::Progress,
+        bare_repo_path: &Arc<str>,
+    ) -> anyhow::Result<()> {
+        let rev = match &self.checkout {
+            git::Checkout::Revision(rev) | git::Checkout::NewBranch(rev) => rev,
+        };
+
+        let bare_repo = git::Repository::new(self.url.clone(), bare_repo_path.clone());
+
+        if Self::is_commit_hash(rev) {
+            Self::fetch_commit_if_missing(progress, &bare_repo, rev)?;
+            return Ok(());
+        }
+
+        // `git clone --local` copies `refs/heads/*` and `refs/tags/*` (not
+        // `refs/remotes/origin/*`). Keep branch updates in remote-tracking refs
+        // (matching `BARE_REPO_FETCH_REFSPEC`) so an existing worktree sharing
+        // this bare repo cache cannot reject the fetch for a checked-out branch;
+        // `sync_local_clone_refs_from_bare_repo` copies them into the clone.
+        // Arbitrary revisions (abbreviated commit IDs, HEAD, refs/tags/...,
+        // etc.) that already resolve in the refreshed bare repo are accepted.
+        let target_ref = rev.split(':').next().unwrap_or(rev.as_ref());
+
+        let fetch_refspec =
+            |progress: &mut console::Progress, refspec: String| -> anyhow::Result<()> {
+                bare_repo.execute(
+                    progress,
+                    vec![
+                        "fetch".into(),
+                        "--recurse-submodules=no".into(),
+                        "--force".into(),
+                        "origin".into(),
+                        refspec.into(),
+                    ],
+                )
+            };
+
+        let ref_exists = |progress: &mut console::Progress, full_ref: &str| -> bool {
+            bare_repo
+                .execute(
+                    progress,
+                    vec!["show-ref".into(), "--verify".into(), full_ref.into()],
+                )
+                .is_ok()
+        };
+
+        let resolves_to_commit = |progress: &mut console::Progress, rev_expr: &str| -> bool {
+            let commit = format!("{rev_expr}^{{commit}}");
+            bare_repo
+                .execute(
+                    progress,
+                    vec![
+                        "rev-parse".into(),
+                        "--verify".into(),
+                        "--quiet".into(),
+                        commit.into(),
+                    ],
+                )
+                .is_ok()
+        };
+
+        // Explicit `refs/tags/<tag>`: verify locally or fetch without double-prefixing.
+        if let Some(tag) = target_ref.strip_prefix("refs/tags/") {
+            let tag_ref = format!("refs/tags/{tag}");
+            if ref_exists(progress, &tag_ref) {
+                return Ok(());
+            }
+
+            let tag_refspec = format!("+{tag_ref}:{tag_ref}");
+            return fetch_refspec(progress, tag_refspec).context(format_context!(
+                "while fetching ref {target_ref} into bare repository {}",
+                bare_repo_path
+            ));
+        }
+
+        // Explicit `refs/heads/<branch>` or `refs/remotes/origin/<branch>`:
+        // update the remote-tracking ref in the bare repo.
+        if let Some(branch) = target_ref
+            .strip_prefix("refs/heads/")
+            .or_else(|| target_ref.strip_prefix("refs/remotes/origin/"))
+        {
+            let branch_refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+            return fetch_refspec(progress, branch_refspec).context(format_context!(
+                "while fetching ref {target_ref} into bare repository {}",
+                bare_repo_path
+            ));
+        }
+
+        // Any other explicit `refs/...` ref cannot be prefixed as a short
+        // branch or tag name; accept it if it already resolves in the bare repo.
+        if target_ref.starts_with("refs/") {
+            if resolves_to_commit(progress, target_ref) {
+                return Ok(());
+            }
+            return Err(format_error!(
+                "while resolving ref {target_ref} in bare repository {}",
+                bare_repo_path
+            ));
+        }
+
+        // For short branch names, always refresh `refs/remotes/origin/<name>` so
+        // it is current without touching `refs/heads/<name>` (which may be
+        // checked out in a worktree sharing this bare repo).
+        let is_known_branch = ref_exists(progress, &format!("refs/heads/{target_ref}"))
+            || ref_exists(progress, &format!("refs/remotes/origin/{target_ref}"));
+        if is_known_branch {
+            let branch_refspec =
+                format!("+refs/heads/{target_ref}:refs/remotes/origin/{target_ref}");
+            return fetch_refspec(progress, branch_refspec).context(format_context!(
+                "while fetching ref {target_ref} into bare repository {}",
+                bare_repo_path
+            ));
+        }
+
+        let tag_ref = format!("refs/tags/{target_ref}");
+        if ref_exists(progress, &tag_ref) {
+            return Ok(());
+        }
+
+        // Accept arbitrary revisions (e.g. abbreviated commit ID, HEAD, main~1)
+        // that resolve in the refreshed bare repository.
+        if resolves_to_commit(progress, target_ref) {
+            return Ok(());
+        }
+
+        // Otherwise, the ref is not yet present locally; try fetching it as a
+        // branch or tag from origin.
+        let branch_refspec = format!("+refs/heads/{target_ref}:refs/remotes/origin/{target_ref}");
+        if fetch_refspec(progress, branch_refspec).is_ok() {
+            return Ok(());
+        }
+
+        let tag_refspec = format!("+refs/tags/{target_ref}:refs/tags/{target_ref}");
+        fetch_refspec(progress, tag_refspec).context(format_context!(
+            "while fetching ref {target_ref} into bare repository {}",
+            bare_repo_path
+        ))?;
+
+        Ok(())
+    }
+
+    fn sync_local_clone_refs_from_bare_repo(
+        progress: &mut console::Progress,
+        workspace_repo: &git::Repository,
+        bare_repo_path: &Arc<str>,
+    ) -> anyhow::Result<()> {
+        // `git clone --local` initializes `refs/remotes/origin/*` from the bare
+        // repo's `refs/heads/*`, which may be stale or checked out in a worktree.
+        // Pull the bare repo's refreshed `refs/remotes/origin/*` without pruning
+        // so branches only present in `refs/heads/*` on a fresh bare clone remain.
+        workspace_repo
+            .execute(
+                progress,
+                vec![
+                    "fetch".into(),
+                    "--recurse-submodules=no".into(),
+                    "--force".into(),
+                    bare_repo_path.clone(),
+                    "+refs/remotes/origin/*:refs/remotes/origin/*".into(),
+                ],
+            )
+            .context(format_context!(
+                "while updating remote-tracking refs from bare repository {}",
+                bare_repo_path
+            ))
+    }
+
     fn execute_default_clone(
         &self,
         progress: &mut console::Progress,
@@ -339,9 +526,14 @@ impl Git {
         filter: Option<String>,
         is_new_branch: IsNewBranch,
     ) -> anyhow::Result<()> {
+        let local_clone = singleton::get_local_clone();
+        let clone_strategy = match local_clone {
+            git::LocalClone::No => "--reference --dissociate",
+            git::LocalClone::Yes => "--local",
+        };
         logger(progress.console.clone(), self.url.clone()).message(
             format!(
-                "execute dissociated reference clone with filter {:?}",
+                "execute clone ({clone_strategy}) with filter {:?}",
                 filter.clone().unwrap_or("None".to_string())
             )
             .as_str(),
@@ -475,15 +667,17 @@ impl Git {
             );
         }
 
-        // Step 3: Clone from bare repo using --reference --dissociate
-        // This creates a new repo with:
-        // - Original URL as remote (not the local bare repo path)
-        // - Objects copied from bare repo (fast, no network needed)
-        // - No alternates file left behind — fully self-contained
+        if local_clone == git::LocalClone::Yes {
+            self.fetch_ref_in_bare_repo(progress, &bare_repo.full_path)?;
+        }
 
+        // Step 3: Clone from the bare repo.
+        // By default, clone from origin using `--reference <bare_repo> --dissociate`,
+        // leaving a fully self-contained clone. With `--local-clone`, clone directly
+        // from the bare repo using `--local` and rewrite `origin` back to `self.url`.
         logger(progress.console.clone(), self.url.clone()).debug(
             format!(
-                "Cloning {} from bare repo with --reference --dissociate",
+                "Cloning {} from bare repo using {clone_strategy}",
                 self.spaces_key
             )
             .as_str(),
@@ -515,24 +709,25 @@ impl Git {
             &workspace_directory,
         ));
 
-        clone_arguments.extend(vec![
-            "--reference".into(),
+        let (strategy_arguments, clone_source) = Self::clone_arguments_and_source(
+            self.url.clone(),
             bare_repo.full_path.clone(),
-            "--dissociate".into(),
-        ]);
+            local_clone,
+        );
+        clone_arguments.extend(strategy_arguments);
 
         // Add filter if specified (currently unused - Default and Blobless both use full clones)
         if let Some(ref filter_str) = filter {
             clone_arguments.push(format!("--filter={filter_str}").into());
         }
 
-        // Handle sparse checkout
-        if self.sparse_checkout.is_some() {
+        // Handle sparse checkout (local clones already pass --no-checkout)
+        if self.sparse_checkout.is_some() && local_clone == git::LocalClone::No {
             clone_arguments.push("--no-checkout".into());
         }
 
-        // Add the original URL (this becomes the remote)
-        clone_arguments.push(self.url.clone());
+        // Add the clone source (original URL for reference clone, bare repo path for local clone)
+        clone_arguments.push(clone_source);
 
         // Add the destination
         clone_arguments.push(self.spaces_key.clone());
@@ -547,11 +742,25 @@ impl Git {
             },
         )
         .context(format_context!(
-            "while cloning repository with reference clone"
+            "while cloning repository with {clone_strategy}"
         ))?;
 
         // Step 4: Setup sparse checkout if needed
         let workspace_repo = git::Repository::new(self.url.clone(), self.spaces_key.clone());
+
+        if local_clone == git::LocalClone::Yes {
+            Self::sync_local_clone_refs_from_bare_repo(
+                progress,
+                &workspace_repo,
+                &bare_repo.full_path,
+            )?;
+            workspace_repo
+                .set_remote_url(progress, "origin", &self.url)
+                .context(format_context!(
+                    "while rewriting origin remote URL to {}",
+                    self.url
+                ))?;
+        }
 
         // Conditional user LFS config (e.g. `includeIf "gitdir:..."`) can only
         // be evaluated now that the repository exists.
@@ -930,10 +1139,12 @@ impl Git {
         name: &str,
     ) -> anyhow::Result<()> {
         // The logic in Repo::uses_bare_repository() needs to stay in sync
-        // with the logic here. Default and Blobless use bare repository
-        // with reference clone (--reference --dissociate): objects are copied
-        // locally from the bare repo cache (fast, no network), and the alternates
-        // file is removed so the workspace clone is fully self-contained.
+        // with the logic here. Default and Blobless use a bare repository cache.
+        // By default, `--reference <bare_repo> --dissociate` copies objects locally
+        // from the bare repo cache and removes the alternates file. With
+        // `--local-clone`, spaces fetches the target ref into the bare repo,
+        // clones directly with `git clone --local <bare_repo>`, and rewrites
+        // `origin` back to the remote URL.
         // Note: Default and Blobless are now equivalent - both create full clones
         // without filters to avoid "unable to read sha1 file" errors.
         //
@@ -1285,6 +1496,304 @@ impl Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_arguments_and_source_match_local_clone_mode() {
+        let (default_args, default_source) = Git::clone_arguments_and_source(
+            "https://example.com/repo.git".into(),
+            "bare-repo".into(),
+            git::LocalClone::No,
+        );
+        assert_eq!(default_args.len(), 3);
+        assert_eq!(default_args[0].as_ref(), "--reference");
+        assert_eq!(default_args[1].as_ref(), "bare-repo");
+        assert_eq!(default_args[2].as_ref(), "--dissociate");
+        assert_eq!(default_source.as_ref(), "https://example.com/repo.git");
+
+        let (local_args, local_source) = Git::clone_arguments_and_source(
+            "https://example.com/repo.git".into(),
+            "bare-repo".into(),
+            git::LocalClone::Yes,
+        );
+        assert_eq!(local_args.len(), 2);
+        assert_eq!(local_args[0].as_ref(), "--local");
+        assert_eq!(local_args[1].as_ref(), "--no-checkout");
+        assert_eq!(local_source.as_ref(), "bare-repo");
+    }
+
+    #[test]
+    fn fetch_ref_in_bare_repo_updates_stale_branch_for_local_clone() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("source");
+        let bare = temp_dir.path().join("source.git");
+        let dest = temp_dir.path().join("dest");
+        std::fs::create_dir(&source).unwrap();
+        run_git(
+            &source,
+            &["init", "--initial-branch=main", "--object-format=sha1"],
+        );
+        let initial_commit = commit_shallow_clone_files(&source, "initial");
+        run_git(
+            temp_dir.path(),
+            &[
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+
+        let updated_commit = commit_shallow_clone_files(&source, "updated");
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/heads/main"]),
+            initial_commit
+        );
+
+        let executor = Git {
+            url: source.to_str().unwrap().into(),
+            spaces_key: dest.to_str().unwrap().into(),
+            worktree_path: "dest".into(),
+            checkout: git::Checkout::Revision("main".into()),
+            clone: git::Clone::Default,
+            is_evaluate_spaces_modules: false,
+            sparse_checkout: None,
+            working_directory: None,
+        };
+        let mut progress = console::Progress::new(console::Console::new_null(), "test", None, None);
+        let bare_path: Arc<str> = bare.to_str().unwrap().into();
+        executor
+            .fetch_ref_in_bare_repo(&mut progress, &bare_path)
+            .unwrap();
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/remotes/origin/main"]),
+            updated_commit
+        );
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/heads/main"]),
+            initial_commit
+        );
+
+        let (args, clone_source) = Git::clone_arguments_and_source(
+            executor.url.clone(),
+            bare_path.clone(),
+            git::LocalClone::Yes,
+        );
+        let mut clone_cmd = vec!["clone".to_string()];
+        clone_cmd.extend(args.iter().map(|a| a.to_string()));
+        clone_cmd.push(clone_source.to_string());
+        clone_cmd.push(dest.to_str().unwrap().to_string());
+        let clone_cmd_refs: Vec<&str> = clone_cmd.iter().map(String::as_str).collect();
+        run_git(temp_dir.path(), &clone_cmd_refs);
+
+        let workspace_repo =
+            git::Repository::new(executor.url.clone(), executor.spaces_key.clone());
+        Git::sync_local_clone_refs_from_bare_repo(&mut progress, &workspace_repo, &bare_path)
+            .unwrap();
+        workspace_repo
+            .set_remote_url(&mut progress, "origin", &executor.url)
+            .unwrap();
+        workspace_repo
+            .checkout(&mut progress, &executor.checkout)
+            .unwrap();
+        workspace_repo
+            .reset_hard_origin_branch(&mut progress, "main")
+            .unwrap();
+
+        assert_eq!(run_git(&dest, &["rev-parse", "HEAD"]), updated_commit);
+        assert_eq!(
+            run_git(&dest, &["remote", "get-url", "origin"]),
+            source.to_str().unwrap()
+        );
+        assert!(!dest.join(".git/objects/info/alternates").exists());
+    }
+
+    #[test]
+    fn fetch_ref_in_bare_repo_handles_branch_checked_out_in_worktree() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("source");
+        let bare = temp_dir.path().join("source.git");
+        let worktree = temp_dir.path().join("worktree");
+        let dest = temp_dir.path().join("dest");
+        std::fs::create_dir(&source).unwrap();
+        run_git(
+            &source,
+            &["init", "--initial-branch=main", "--object-format=sha1"],
+        );
+        let initial_commit = commit_shallow_clone_files(&source, "initial");
+        run_git(
+            temp_dir.path(),
+            &[
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        run_git(
+            &bare,
+            &["worktree", "add", worktree.to_str().unwrap(), "main"],
+        );
+
+        let updated_commit = commit_shallow_clone_files(&source, "updated");
+
+        let executor = Git {
+            url: source.to_str().unwrap().into(),
+            spaces_key: dest.to_str().unwrap().into(),
+            worktree_path: "dest".into(),
+            checkout: git::Checkout::Revision("main".into()),
+            clone: git::Clone::Default,
+            is_evaluate_spaces_modules: false,
+            sparse_checkout: None,
+            working_directory: None,
+        };
+        let mut progress = console::Progress::new(console::Console::new_null(), "test", None, None);
+        let bare_path: Arc<str> = bare.to_str().unwrap().into();
+        executor
+            .fetch_ref_in_bare_repo(&mut progress, &bare_path)
+            .unwrap();
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/remotes/origin/main"]),
+            updated_commit
+        );
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/heads/main"]),
+            initial_commit
+        );
+
+        let (args, clone_source) = Git::clone_arguments_and_source(
+            executor.url.clone(),
+            bare_path.clone(),
+            git::LocalClone::Yes,
+        );
+        let mut clone_cmd = vec!["clone".to_string()];
+        clone_cmd.extend(args.iter().map(|a| a.to_string()));
+        clone_cmd.push(clone_source.to_string());
+        clone_cmd.push(dest.to_str().unwrap().to_string());
+        let clone_cmd_refs: Vec<&str> = clone_cmd.iter().map(String::as_str).collect();
+        run_git(temp_dir.path(), &clone_cmd_refs);
+
+        let workspace_repo =
+            git::Repository::new(executor.url.clone(), executor.spaces_key.clone());
+        Git::sync_local_clone_refs_from_bare_repo(&mut progress, &workspace_repo, &bare_path)
+            .unwrap();
+        workspace_repo
+            .set_remote_url(&mut progress, "origin", &executor.url)
+            .unwrap();
+        workspace_repo
+            .checkout(&mut progress, &executor.checkout)
+            .unwrap();
+        workspace_repo
+            .reset_hard_origin_branch(&mut progress, "main")
+            .unwrap();
+
+        assert_eq!(run_git(&dest, &["rev-parse", "HEAD"]), updated_commit);
+    }
+
+    #[test]
+    fn fetch_ref_in_bare_repo_fetches_dangling_commit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("source");
+        let bare = temp_dir.path().join("source.git");
+        std::fs::create_dir(&source).unwrap();
+        run_git(
+            &source,
+            &["init", "--initial-branch=main", "--object-format=sha1"],
+        );
+        commit_shallow_clone_files(&source, "initial");
+        run_git(
+            temp_dir.path(),
+            &[
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+
+        run_git(&source, &["checkout", "--detach"]);
+        let dangling_commit = commit_shallow_clone_files(&source, "dangling");
+
+        let executor = Git {
+            url: source.to_str().unwrap().into(),
+            spaces_key: "checkout".into(),
+            worktree_path: "checkout".into(),
+            checkout: git::Checkout::Revision(dangling_commit.clone().into()),
+            clone: git::Clone::Default,
+            is_evaluate_spaces_modules: false,
+            sparse_checkout: None,
+            working_directory: None,
+        };
+        let mut progress = console::Progress::new(console::Console::new_null(), "test", None, None);
+        let bare_path: Arc<str> = bare.to_str().unwrap().into();
+        executor
+            .fetch_ref_in_bare_repo(&mut progress, &bare_path)
+            .unwrap();
+
+        let commit_obj = format!("{dangling_commit}^{{commit}}");
+        run_git(&bare, &["cat-file", "-e", &commit_obj]);
+    }
+
+    #[test]
+    fn fetch_ref_in_bare_repo_accepts_arbitrary_revisions() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = temp_dir.path().join("source");
+        let bare = temp_dir.path().join("source.git");
+        std::fs::create_dir(&source).unwrap();
+        run_git(
+            &source,
+            &["init", "--initial-branch=main", "--object-format=sha1"],
+        );
+        let initial_commit = commit_shallow_clone_files(&source, "initial");
+        run_git(&source, &["tag", "v1.0"]);
+        run_git(
+            temp_dir.path(),
+            &[
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+
+        let updated_commit = commit_shallow_clone_files(&source, "updated");
+        run_git(&source, &["tag", "v1.1"]);
+
+        let abbreviated_initial = &initial_commit[..7];
+        let bare_path: Arc<str> = bare.to_str().unwrap().into();
+
+        for rev in [
+            abbreviated_initial,
+            "HEAD",
+            "refs/tags/v1.0",
+            "refs/tags/v1.1",
+            "refs/heads/main",
+        ] {
+            let executor = Git {
+                url: source.to_str().unwrap().into(),
+                spaces_key: "checkout".into(),
+                worktree_path: "checkout".into(),
+                checkout: git::Checkout::Revision(rev.into()),
+                clone: git::Clone::Default,
+                is_evaluate_spaces_modules: false,
+                sparse_checkout: None,
+                working_directory: None,
+            };
+            let mut progress =
+                console::Progress::new(console::Console::new_null(), "test", None, None);
+            executor
+                .fetch_ref_in_bare_repo(&mut progress, &bare_path)
+                .unwrap_or_else(|err| panic!("failed for rev {rev}: {err:#}"));
+        }
+
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/remotes/origin/main"]),
+            updated_commit
+        );
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/tags/v1.1"]),
+            updated_commit
+        );
+    }
 
     fn run_git(directory: &std::path::Path, args: &[&str]) -> String {
         let output = std::process::Command::new("git")

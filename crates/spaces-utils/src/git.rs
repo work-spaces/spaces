@@ -8,6 +8,13 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use strum::Display;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LocalClone {
+    #[default]
+    No,
+    Yes,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IgnoreSubmodules {
     No,
@@ -2048,6 +2055,23 @@ impl Repository {
 
     pub fn stash_pop(&self, progress_bar: &mut console::Progress) -> anyhow::Result<()> {
         stash_pop(progress_bar, &self.url, &self.full_path)
+    }
+
+    pub fn set_remote_url(
+        &self,
+        progress_bar: &mut console::Progress,
+        remote: &str,
+        url: &str,
+    ) -> anyhow::Result<()> {
+        self.execute(
+            progress_bar,
+            vec!["remote".into(), "set-url".into(), remote.into(), url.into()],
+        )
+        .context(format_context!(
+            "while setting remote {remote} URL to {url} in {}",
+            self.full_path
+        ))?;
+        Ok(())
     }
 
     pub fn checkout(

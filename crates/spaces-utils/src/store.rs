@@ -59,8 +59,8 @@ pub enum StoreCommand {
         /// Show which entries have errors and will be deleted without deleting the data
         #[clap(long)]
         dry_run: bool,
-        /// Run git fsck on bare repositories to detect issues, then fetch all bare repositories
-        /// to repair and update them
+        /// Run git gc and git fsck on bare repositories to detect issues, then fetch all bare
+        /// repositories to repair and update them
         #[clap(long)]
         git_fsck: bool,
     },
@@ -84,8 +84,8 @@ pub enum StoreCommand {
 pub enum CloneType {
     #[default]
     Reference, // --reference clone (Default/Blobless)
-    Worktree, // worktree (deprecated)
-    Shallow,  // shallow clone
+    Worktree,
+    Shallow, // shallow clone
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1088,13 +1088,13 @@ impl Store {
 
             // dry-run: 1 pass over bare_repo_paths (health check if --git-fsck)
             // live:    3 passes over bare_repo_paths with --git-fsck (gc + fsck + fetch),
-            //          otherwise 1 pass (gc)
-            let bare_passes = if is_dry_run {
-                if run_git_fsck { 1u64 } else { 0u64 }
-            } else if run_git_fsck {
-                3u64
-            } else {
+            //          otherwise 0 passes
+            let bare_passes = if !run_git_fsck {
+                0u64
+            } else if is_dry_run {
                 1u64
+            } else {
+                3u64
             };
             let total = (unmanaged_candidates.len() + self.entries.len()) as u64
                 + bare_repo_paths.len() as u64 * bare_passes;
@@ -1266,7 +1266,7 @@ impl Store {
                     }
                     bare_repos_repaired = repos_needing_repair.len();
                 } else {
-                    // Phase 1: maintenance (gc) - always run
+                    // Phase 1: maintenance (gc) - only run with --git-fsck
                     for repo_path in &bare_repo_paths {
                         let path_str = repo_path.to_string_lossy();
                         let mut git_progress =
@@ -1326,19 +1326,6 @@ impl Store {
                             );
                         }
                     }
-                }
-            }
-            // Also run gc on bare repos even when --git-fsck is not specified
-            if !bare_repo_paths.is_empty() && !run_git_fsck && !is_dry_run {
-                // Only run gc (no fsck or repair)
-                for repo_path in &bare_repo_paths {
-                    let path_str = repo_path.to_string_lossy();
-                    let mut git_progress = start_git_progress(&progress, repo_path, GIT_ACTION_GC);
-
-                    if !git::run_bare_repo_maintenance(&mut git_progress, path_str.as_ref()) {
-                        log.warning(format!("gc failed for bare repo: {path_str}").as_str());
-                    }
-                    progress.increment(1);
                 }
             }
             let finalize_message = {
@@ -1803,17 +1790,15 @@ fn emit_pretty_fix_report(console: &console::Console, report: &FixActionReport) 
     };
     rows.push(vec!["Staging areas".to_string(), staging_outcome]);
 
-    let bare_gc_outcome = if report.bare_repos_discovered == 0 {
+    let bare_gc_outcome = if !report.run_git_fsck {
+        "skipped (--git-fsck not set)".to_string()
+    } else if report.bare_repos_discovered == 0 {
         "no bare repos found".to_string()
     } else if report.is_dry_run {
-        if report.run_git_fsck {
-            format!(
-                "would run gc on {} bare repo(s)",
-                report.bare_repos_discovered
-            )
-        } else {
-            "skipped (dry run without --git-fsck)".to_string()
-        }
+        format!(
+            "would run gc on {} bare repo(s)",
+            report.bare_repos_discovered
+        )
     } else {
         format!("ran gc on {} bare repo(s)", report.bare_repos_discovered)
     };
